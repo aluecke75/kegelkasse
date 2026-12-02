@@ -1095,6 +1095,250 @@ def check_guest_cashbook_marking(client):
     check("Selbsttest-Daten (Gast-Kassenbuch) aufgeräumt", rest == 0, f"{rest} Reste")
 
 
+def check_event_cashbook_reset(client):
+    """K1/V1/V2: Neuabrechnen, Ausfallen und Löschen eines Kegelabends lassen keine
+    Kassenbuch-Einträge doppelt oder als Waisen stehen. Kassenbuch-Summe (nicht storniert)
+    und Kontostand der Barkasse bewegen sich immer gleich."""
+    from datetime import date
+    from models import (
+        AccountTransaction, CashbookEntry, Document, Member, MemberPenaltyTransaction,
+        ParticipantPenalty, PenaltyType,
+    )
+    from routes.cashbook import account_balance
+    from routes.events import event_cashbook_entries
+
+    marker = "SELBSTTEST-KASSENBUCH"
+    event_day = date(2098, 7, 1)
+
+    def cashbook_sum(event_id):
+        with app.app_context():
+            event = db.session.get(BowlingEvent, event_id)
+            return sum(e.signed_amount_cents() for e in event_cashbook_entries(event)) if event else 0
+
+    with app.app_context():
+        pump_type = PenaltyType.query.filter_by(key="penalty_pump").first()
+        if not pump_type:
+            check("Kassenbuch-Neuabrechnung: Strafart gefunden", False, "keine Strafart penalty_pump")
+            return
+        member = Member(first_name=marker, last_name="Mitglied", active=False, joined_at=event_day)
+        db.session.add(member)
+        event = BowlingEvent(event_date=event_day, lane_cost_cents=0, status="settlement", note=marker)
+        db.session.add(event)
+        db.session.flush()
+        part = EventParticipant(event_id=event.id, member_id=member.id, status="present")
+        db.session.add(part)
+        db.session.flush()
+        db.session.add(ParticipantPenalty(participant_id=part.id, penalty_type_id=pump_type.id, quantity=2, amount_cents=0))
+        db.session.commit()
+        ids = {"event": event.id, "member": member.id, "part": part.id}
+        start_balance = account_balance("cash")
+
+    eid = ids["event"]
+
+    def post(action, **fields):
+        data = {"action": action, **fields}
+        r = client.post(f"/events/{eid}", data=data, follow_redirects=True)
+        return r.status_code == 200 and "Internal Server" not in r.get_data(as_text=True)
+
+    def balance_delta():
+        with app.app_context():
+            return account_balance("cash") - start_balance
+
+    def set_status(status):
+        with app.app_context():
+            db.session.get(BowlingEvent, eid).status = status
+            db.session.commit()
+
+    # 1. Abrechnung: 4,00 € bar, Bahnkosten 18,50 €
+    ok = post("save_settlement", **{f"paid_{ids['part']}": "4,00"})
+    ok = post("final_close", lane_cost="18,50") and ok
+    check("Kassenbuch-Neuabrechnung: erste Abrechnung und Abschluss ok", ok)
+    check("Kassenbuch-Neuabrechnung: Kassenbuch und Kontostand stimmen nach erster Abrechnung",
+          cashbook_sum(eid) == balance_delta() == 400 - 1850, f"Kassenbuch {cashbook_sum(eid)}, Konto {balance_delta()}")
+
+    # Beleg an den Bahnkosten-Eintrag hängen
+    with app.app_context():
+        lane_entry = next(e for e in event_cashbook_entries(db.session.get(BowlingEvent, eid)) if e.category == "Bahnkosten")
+        doc = Document(
+            title=marker, category="Kegelbahn-Rechnung", document_date=event_day, original_filename="x.pdf",
+            stored_filename=f"{marker}.pdf", mime_type="application/pdf", file_size=0, event_id=eid,
+            cashbook_entry_id=lane_entry.id,
+        )
+        db.session.add(doc)
+        db.session.commit()
+        doc_id, old_lane_id = doc.id, lane_entry.id
+
+    # 2. Wieder öffnen, neu abrechnen (6,00 € bar), erneut abschließen
+    ok = post("reopen")
+    set_status("settlement")
+    ok = post("save_settlement", **{f"paid_{ids['part']}": "6,00"}) and ok
+    with app.app_context():
+        void_entries = [e for e in event_cashbook_entries(db.session.get(BowlingEvent, eid), include_void=True) if e.is_void]
+        check("Kassenbuch-Neuabrechnung: alte Einträge storniert mit Grund", len(void_entries) == 2 and all(e.void_reason for e in void_entries), f"{len(void_entries)} storniert")
+    check("Kassenbuch-Neuabrechnung: nach Neuabrechnung nur 6,00 € aktiv (Bahnkosten noch offen)",
+          cashbook_sum(eid) == balance_delta() == 600, f"Kassenbuch {cashbook_sum(eid)}, Konto {balance_delta()}")
+    ok = post("final_close", lane_cost="18,50") and ok
+    check("Kassenbuch-Neuabrechnung: Wiedereröffnen und erneuter Abschluss ok", ok)
+    check("Kassenbuch-Neuabrechnung: keine doppelten Einträge, Kassenbuch gleich Kontostand",
+          cashbook_sum(eid) == balance_delta() == 600 - 1850, f"Kassenbuch {cashbook_sum(eid)}, Konto {balance_delta()}")
+    with app.app_context():
+        new_lane = next(e for e in event_cashbook_entries(db.session.get(BowlingEvent, eid)) if e.category == "Bahnkosten")
+        check("Kassenbuch-Neuabrechnung: Beleg zeigt auf den neuen Bahnkosten-Eintrag",
+              db.session.get(Document, doc_id).cashbook_entry_id == new_lane.id != old_lane_id)
+
+    # 3. Von Hand stornierter Eintrag, danach neu abrechnen: Storno-Kontobewegung darf nicht übrig bleiben
+    with app.app_context():
+        pay_entry = next(e for e in event_cashbook_entries(db.session.get(BowlingEvent, eid)) if e.category == "Barzahlung Strafen")
+        pay_id = pay_entry.id
+    r = client.post(f"/cashbook/{pay_id}/void", data={"void_reason": "Selbsttest Handstorno"}, follow_redirects=True)
+    check("Kassenbuch-Neuabrechnung: Handstorno ok", r.status_code == 200)
+    ok = post("reopen")
+    set_status("settlement")
+    ok = post("save_settlement", **{f"paid_{ids['part']}": "5,00"}) and ok
+    check("Kassenbuch-Neuabrechnung: nach Handstorno + Neuabrechnung stimmen Kassenbuch und Konto",
+          cashbook_sum(eid) == balance_delta() == 500, f"Kassenbuch {cashbook_sum(eid)}, Konto {balance_delta()}")
+
+    # 4. Ausfallen lassen: nichts bleibt aktiv
+    ok = post("reopen") and ok  # "Ausgefallen" ist nur bei einem offenen Abend möglich
+    ok = post("cancel_event", cancel_reason="Selbsttest") and ok
+    check("Kassenbuch-Ausfall: keine aktiven Einträge, Kontostand wie am Anfang",
+          cashbook_sum(eid) == 0 and balance_delta() == 0, f"Kassenbuch {cashbook_sum(eid)}, Konto {balance_delta()}")
+
+    # 5. Löschen (Admin): auch hier keine aktiven Waisen
+    set_status("settlement")
+    ok = post("save_settlement", **{f"paid_{ids['part']}": "3,00"}) and ok
+    check("Kassenbuch-Löschen: vor dem Löschen 3,00 € aktiv", cashbook_sum(eid) == balance_delta() == 300, f"Kassenbuch {cashbook_sum(eid)}, Konto {balance_delta()}")
+    r = client.post(f"/events/{eid}/delete", follow_redirects=True)
+    check("Kassenbuch-Löschen: Löschen ok", r.status_code == 200 and "Internal Server" not in r.get_data(as_text=True))
+    with app.app_context():
+        orphans = CashbookEntry.query.filter(
+            CashbookEntry.note.like(f"Automatisch%Kegelabend #{eid} %"), CashbookEntry.is_void == False,  # noqa: E712
+        ).count()
+    check("Kassenbuch-Löschen: keine aktiven Kassenbuch-Waisen, Kontostand wie am Anfang", orphans == 0 and balance_delta() == 0, f"{orphans} Waisen, Konto {balance_delta()}")
+
+    with app.app_context():
+        AuditLog.query.filter(
+            ((AuditLog.object_type == "BowlingEvent") & (AuditLog.object_id == eid))
+            | ((AuditLog.object_type == "CashbookEntry") & (AuditLog.details.like(f"%Kegelabend #{eid} %")))
+        ).delete(synchronize_session=False)
+        old_ids = [e.id for e in CashbookEntry.query.filter(CashbookEntry.note.like(f"Automatisch%Kegelabend #{eid} %")).all()]
+        Document.query.filter_by(id=doc_id).delete(synchronize_session=False)
+        AccountTransaction.query.filter(AccountTransaction.description.like(f"%Kegelabend #{eid} %")).delete(synchronize_session=False)
+        for old_id in old_ids:
+            AccountTransaction.query.filter(AccountTransaction.description.like(f"Storno Kassenbuch #{old_id}:%")).delete(synchronize_session=False)
+        MemberPenaltyTransaction.query.filter_by(event_id=eid).delete(synchronize_session=False)
+        CashbookEntry.query.filter(CashbookEntry.id.in_(old_ids)).delete(synchronize_session=False)
+        ParticipantPenalty.query.filter_by(participant_id=ids["part"]).delete(synchronize_session=False)
+        EventParticipant.query.filter_by(event_id=eid).delete(synchronize_session=False)
+        BowlingEvent.query.filter_by(id=eid).delete(synchronize_session=False)
+        Member.query.filter_by(id=ids["member"]).delete(synchronize_session=False)
+        db.session.commit()
+        rest = (
+            CashbookEntry.query.filter(CashbookEntry.id.in_(old_ids)).count()
+            + BowlingEvent.query.filter_by(note=marker).count()
+            + Member.query.filter_by(first_name=marker).count()
+            + Document.query.filter_by(title=marker).count()
+        )
+    check("Selbsttest-Daten (Kassenbuch-Neuabrechnung) aufgeräumt", rest == 0 and balance_delta() == 0, f"{rest} Reste, Konto {balance_delta()}")
+
+
+def check_annual_closing_cutoff(client):
+    """K2: Der Jahresabschluss rechnet Kontostände und Strafkonten zum 31.12. des Jahres,
+    nicht mit dem heutigen Stand (Buchungen des Folgejahres zählen nicht mit)."""
+    from datetime import date
+    from models import AccountTransaction, Member, MemberPenaltyTransaction
+    from routes.annual_closings import annual_year_summary
+
+    marker = "SELBSTTEST-STICHTAG"
+    with app.app_context():
+        member = Member(first_name=marker, last_name="Mitglied", active=False, joined_at=date(2097, 1, 1))
+        db.session.add(member)
+        db.session.flush()
+        before = annual_year_summary(2098)
+        db.session.add_all([
+            AccountTransaction(account="bank", category="selbsttest", amount_cents=100_00, booking_date=date(2098, 12, 31), description=marker),
+            AccountTransaction(account="bank", category="selbsttest", amount_cents=7_00, booking_date=date(2099, 1, 5), description=marker),
+            AccountTransaction(account="cash", category="selbsttest", amount_cents=-3_00, booking_date=date(2099, 2, 1), description=marker),
+            MemberPenaltyTransaction(member_id=member.id, category="penalty", amount_cents=5_00, booking_date=date(2098, 12, 30), description=marker),
+            MemberPenaltyTransaction(member_id=member.id, category="penalty", amount_cents=9_00, booking_date=date(2099, 1, 2), description=marker),
+        ])
+        db.session.commit()
+        after = annual_year_summary(2098)
+        diff = lambda key: after[key] - before[key]
+        check("Jahresabschluss-Stichtag: Bank zählt nur Buchungen bis 31.12.", diff("bank_balance_cents") == 100_00, f"Differenz {diff('bank_balance_cents')}")
+        check("Jahresabschluss-Stichtag: Barkasse ignoriert Buchung im Folgejahr", diff("cash_balance_cents") == 0, f"Differenz {diff('cash_balance_cents')}")
+        check("Jahresabschluss-Stichtag: Offene Strafen nur bis 31.12.", diff("open_penalties_cents") == 5_00, f"Differenz {diff('open_penalties_cents')}")
+
+        AccountTransaction.query.filter_by(description=marker).delete(synchronize_session=False)
+        MemberPenaltyTransaction.query.filter_by(description=marker).delete(synchronize_session=False)
+        Member.query.filter_by(first_name=marker).delete(synchronize_session=False)
+        db.session.commit()
+        rest = AccountTransaction.query.filter_by(description=marker).count() + Member.query.filter_by(first_name=marker).count()
+    check("Selbsttest-Daten (Jahresabschluss-Stichtag) aufgeräumt", rest == 0, f"{rest} Reste")
+
+
+def check_penalty_bank_transfer(client):
+    """K3: Eine Strafgeld-Überweisung (Seite Strafkonten) erscheint im Kassenbuch, senkt das
+    Strafkonto, erhöht die Bank - und ein Storno im Kassenbuch bucht das Strafkonto zurück."""
+    from datetime import date
+    from models import AccountTransaction, AuditLog, CashbookEntry, Member, MemberPenaltyTransaction
+    from routes.cashbook import account_balance
+    from routes.penalty_balances import member_penalty_balance
+
+    marker = "SELBSTTEST-STRAFUEBERWEISUNG"
+    with app.app_context():
+        member = Member(first_name=marker, last_name="Mitglied", active=False, joined_at=date(2098, 1, 1))
+        db.session.add(member)
+        db.session.flush()
+        db.session.add(MemberPenaltyTransaction(member_id=member.id, category="event_penalty", amount_cents=1200, booking_date=date(2098, 3, 1), description=marker))
+        db.session.commit()
+        member_id = member.id
+        bank_start = account_balance("bank")
+
+    r = client.post("/penalty-balances", data={
+        "member_id": str(member_id), "amount": "12,00", "booking_date": "2098-03-02", "note": "Selbsttest Überweisung",
+    }, follow_redirects=True)
+    check("Strafgeld-Überweisung: Buchung ok", r.status_code == 200 and "Internal Server" not in r.get_data(as_text=True), f"Status {r.status_code}")
+
+    entry_id = None
+    with app.app_context():
+        transfer_id = MemberPenaltyTransaction.query.filter_by(member_id=member_id, category="bank_transfer").value(MemberPenaltyTransaction.id)
+        entry = CashbookEntry.query.filter_by(penalty_transaction_id=transfer_id).first() if transfer_id else None
+        check("Strafgeld-Überweisung: Kassenbuch-Eintrag (Einnahme, Bank, 12,00 €) angelegt",
+              entry is not None and entry.direction == "income" and entry.account == "bank" and entry.amount_cents == 1200, f"{entry and (entry.direction, entry.account, entry.amount_cents)}")
+        check("Strafgeld-Überweisung: Strafkonto ausgeglichen, Bank +12,00 €",
+              member_penalty_balance(member_id) == 0 and account_balance("bank") - bank_start == 1200,
+              f"Strafkonto {member_penalty_balance(member_id)}, Bank {account_balance('bank') - bank_start}")
+        entry_id = entry.id if entry else None
+
+    if entry_id:
+        r = client.post(f"/cashbook/{entry_id}/void", data={"void_reason": "Selbsttest Storno"}, follow_redirects=True)
+        html = r.get_data(as_text=True)
+        check("Strafgeld-Überweisung: Storno ok, ohne Warnung über nicht zurückgebuchtes Strafkonto",
+              r.status_code == 200 and "Internal Server" not in html and "nicht mehr gefunden" not in html, f"Status {r.status_code}")
+        with app.app_context():
+            check("Strafgeld-Überweisung: nach Storno Strafkonto wieder offen (12,00 €) und Bank wie vorher",
+                  member_penalty_balance(member_id) == 1200 and account_balance("bank") == bank_start,
+                  f"Strafkonto {member_penalty_balance(member_id)}, Bank {account_balance('bank') - bank_start}")
+
+    with app.app_context():
+        AuditLog.query.filter(
+            ((AuditLog.object_type == "Member") & (AuditLog.object_id == member_id))
+            | ((AuditLog.object_type == "CashbookEntry") & (AuditLog.object_id == entry_id))
+        ).delete(synchronize_session=False)
+        AccountTransaction.query.filter(
+            (AccountTransaction.description.like(f"Überweisung Strafgeld %{marker}%"))
+            | (AccountTransaction.description.like(f"Storno Kassenbuch #{entry_id}:%"))
+        ).delete(synchronize_session=False)
+        MemberPenaltyTransaction.query.filter_by(member_id=member_id).delete(synchronize_session=False)
+        CashbookEntry.query.filter_by(id=entry_id).delete(synchronize_session=False)
+        Member.query.filter_by(id=member_id).delete(synchronize_session=False)
+        db.session.commit()
+        rest = Member.query.filter_by(first_name=marker).count()
+        bank_back = account_balance("bank") == bank_start
+    check("Selbsttest-Daten (Strafgeld-Überweisung) aufgeräumt", rest == 0 and bank_back, f"{rest} Reste, Bank wie vorher: {bank_back}")
+
+
 def check_audit_log_cleanup(client):
     """Revisionsprotokoll bereinigen: Aufbewahrungsfrist speichern, alte
     operative Einträge werden gelöscht, geschützte Kategorien bleiben
@@ -1852,6 +2096,20 @@ def check_pwa():
         "PWA: Button 'App installieren' standardmäßig ausgeblendet, Einblenden nur auf Mobilgeräten",
         'id="installBtn"' in html and ".install-btn { display:none" in html and "if (standalone || !isMobile || !touch) { return; }" in html,
     )
+    # Der Button steht in einer eigenen Zeile unter Name und Version (am Handy sonst rechts abgeschnitten)
+    # und hat den gleichen Gelbton wie der Update-Hinweis, nicht mehr Grün.
+    check(
+        "PWA: Button 'App installieren' unter Name/Version, im gleichen Gelb wie der Update-Hinweis",
+        html.index('class="brand-line"') < html.index('id="installBtn"')
+        and ".install-btn { display:none" in html
+        and "background:#fbbf24; border:1px solid #f59e0b" in html.split(".install-btn {", 1)[1].split("}", 1)[0],
+    )
+    # Firefox (Android): Menü -> "Mehr" -> "App zum Startbildschirm hinzufügen"
+    check(
+        "PWA: Firefox-Anleitung 'Mehr' -> 'App zum Startbildschirm hinzufügen'",
+        '/Firefox/.test(ua)' in html
+        and 'öffnen, \\"Mehr\\" antippen und \\"App zum Startbildschirm hinzufügen\\" wählen' in html,
+    )
 
 
 def run():
@@ -1897,6 +2155,9 @@ def run():
         check_guest_penalty_policy(client)
         check_settings_card_order(client)
         check_guest_cashbook_marking(client)
+        check_event_cashbook_reset(client)
+        check_annual_closing_cutoff(client)
+        check_penalty_bank_transfer(client)
         check_audit_log_cleanup(client)
 
     check_pwa()

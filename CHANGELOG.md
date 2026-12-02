@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.99.39
+
+Geld (Fehlerprüfung 2026-11-12, Funde K1, V1, V2, D22, K2, K3).
+
+- **Kegelabend neu abrechnen, ausfallen lassen, löschen (K1/V1/V2):** Die zugehörigen
+  Kassenbuch-Einträge ("Barzahlung Strafen", "Bahnkosten") werden dabei storniert (mit Grund) statt
+  stehen zu bleiben. Vorher zeigte das Kassenbuch nach einer Neuabrechnung doppelte Einträge, während
+  der Kontostand stimmte. Ein früher von Hand stornierter Eintrag hinterlässt keine übrig gebliebene
+  Storno-Kontobewegung mehr. Ein Bahnkosten-Beleg wandert beim erneuten Abschluss auf den neuen Eintrag.
+- **Jahresabschluss (K2):** Barkasse, Bank, offene Strafen und Guthaben werden zum 31.12. des Jahres
+  berechnet und nicht mehr mit dem heutigen Stand. Buchungen des Folgejahres fließen nicht mehr in
+  den Abschluss ein.
+- **Strafgeld per Bank (K3):** Eine Überweisung auf der Seite "Strafkonten" erscheint jetzt auch im
+  Kassenbuch (Einnahme, Bank, "Ausgleich offene Strafzahlung") und lässt sich dort stornieren; das
+  Storno bucht das Strafkonto des Mitglieds zurück.
+- Neue Prüfungen: `check_event_cashbook_reset`, `check_annual_closing_cutoff`,
+  `check_penalty_bank_transfer`.
+- **PWA-Button "App installieren":** Steht am Handy jetzt in einer eigenen Zeile unter "Kegelkasse" und
+  der Versionsnummer (vorher rechts abgeschnitten) und ist im gleichen Gelb wie der Update-Hinweis
+  statt grün. Nach der Installation bleibt er wie bisher ausgeblendet. Die Anleitung, die der Button
+  ohne Installationsdialog zeigt, hat für Firefox jetzt den richtigen Text (Menü ⋮, "Mehr", dann
+  "App zum Startbildschirm hinzufügen"); vorher stand dort nur "Installieren".
+
 ## v0.99.38
 
 Sicherheit (Fehlerprüfung 2026-11-12, Funde T1, T2, T7, T9, T10) und Datenschutz.

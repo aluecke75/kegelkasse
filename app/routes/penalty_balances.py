@@ -6,14 +6,17 @@ from flask_login import login_required, current_user
 
 from extensions import app
 from auth import role_required
-from models import db, Member, MemberPenaltyTransaction, AccountTransaction
+from models import db, Member, MemberPenaltyTransaction, AccountTransaction, CashbookEntry
 from services.money import cents_to_euro, form_euro_to_cents
 from services.audit import audit_log
 
 
-def member_penalty_balance(member_id):
-    transactions = MemberPenaltyTransaction.query.filter_by(member_id=member_id).all()
-    return sum(transaction.amount_cents for transaction in transactions)
+def member_penalty_balance(member_id, as_of=None):
+    """Strafkonto-Saldo eines Mitglieds. Mit as_of: Stand zu diesem Datum (einschließlich)."""
+    query = MemberPenaltyTransaction.query.filter_by(member_id=member_id)
+    if as_of is not None:
+        query = query.filter(MemberPenaltyTransaction.booking_date <= as_of)
+    return sum(transaction.amount_cents for transaction in query.all())
 
 
 def penalty_balance_export_rows():
@@ -63,13 +66,15 @@ def penalty_balances():
 
         description = note or "Überweisung Strafgeld"
 
-        db.session.add(MemberPenaltyTransaction(
+        transfer = MemberPenaltyTransaction(
             member_id=member.id,
             category="bank_transfer",
             amount_cents=-amount_cents,
             booking_date=booking_date,
             description=description,
-        ))
+        )
+        db.session.add(transfer)
+        db.session.flush()
 
         db.session.add(AccountTransaction(
             account="bank",
@@ -77,6 +82,21 @@ def penalty_balances():
             amount_cents=amount_cents,
             booking_date=booking_date,
             description=f"Überweisung Strafgeld {member.display_name()}: {description}",
+        ))
+
+        # Auch im Kassenbuch erscheinen (Liste, Export, Einnahmen) und dort stornierbar sein;
+        # die Verknüpfung zur Strafkonto-Buchung erlaubt, beim Storno das Strafkonto zurückzubuchen.
+        db.session.add(CashbookEntry(
+            booking_date=booking_date,
+            direction="income",
+            account="bank",
+            amount_cents=amount_cents,
+            category="Ausgleich offene Strafzahlung",
+            person=member.display_name(),
+            reason="Ausgleich offene Strafzahlung",
+            note=f"Automatisch aus Strafkonten (Überweisung): {description}",
+            penalty_transaction_id=transfer.id,
+            created_by_user_id=current_user.id,
         ))
 
         audit_log(

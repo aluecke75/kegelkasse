@@ -12,7 +12,7 @@ from models import db, Member, BowlingEvent, AnnualClosing, CashAudit, AccountTr
 from services.money import cents_to_euro
 from services.audit import audit_log, annual_closing_snapshot
 from services.pdf import _PDF_PAGE_WIDTH, _pdf_text_cmd, _pdf_page_header_cmds, _pdf_footer_cmds, _pdf_assemble, get_logo_pdf_image
-from routes.cashbook import account_balance
+from routes.cashbook import account_balance_as_of
 from routes.penalty_balances import member_penalty_balance
 from routes.interest import interest_year_totals
 
@@ -76,8 +76,9 @@ def annual_year_summary(year):
     members = Member.query.all()
     open_penalties_cents = 0
     member_credits_cents = 0
+    year_end = end - timedelta(days=1)
     for member in members:
-        balance = member_penalty_balance(member.id)
+        balance = member_penalty_balance(member.id, as_of=year_end)
         if balance > 0:
             open_penalties_cents += balance
         elif balance < 0:
@@ -86,8 +87,10 @@ def annual_year_summary(year):
     last_audit = CashAudit.query.filter(CashAudit.audit_date <= end - timedelta(days=1)).order_by(CashAudit.audit_date.desc(), CashAudit.created_at.desc()).first()
 
     return {
-        "cash_balance_cents": account_balance("cash"),
-        "bank_balance_cents": account_balance("bank"),
+        # Stand zum 31.12. des Jahres, nicht "heute": sonst fließen Buchungen des neuen
+        # Jahres in den (unveränderlichen) Abschluss ein.
+        "cash_balance_cents": account_balance_as_of("cash", year_end),
+        "bank_balance_cents": account_balance_as_of("bank", year_end),
         "open_penalties_cents": open_penalties_cents,
         "member_credits_cents": member_credits_cents,
         "event_count": BowlingEvent.query.filter(BowlingEvent.event_date >= start, BowlingEvent.event_date < end, BowlingEvent.status == "closed").count(),

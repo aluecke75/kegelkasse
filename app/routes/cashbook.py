@@ -359,17 +359,18 @@ def cashbook_void(entry_id):
         original_payment = MemberPenaltyTransaction.query.get(entry.penalty_transaction_id)
         if (
             original_payment
-            and original_payment.category == "cash_payment"
+            and original_payment.category in ("cash_payment", "bank_transfer")
             and original_payment.amount_cents == -(entry.amount_cents or 0)
         ):
+            is_transfer = original_payment.category == "bank_transfer"
             db.session.add(MemberPenaltyTransaction(
                 member_id=original_payment.member_id,
                 event_id=original_payment.event_id,
                 participant_id=original_payment.participant_id,
-                category="cash_payment_void",
+                category="bank_transfer_void" if is_transfer else "cash_payment_void",
                 amount_cents=-original_payment.amount_cents,
                 booking_date=datetime.today().date(),
-                description=f"Storno Barzahlung (Kassenbuch #{entry.id}): {reason}",
+                description=f"Storno {'Überweisung' if is_transfer else 'Barzahlung'} (Kassenbuch #{entry.id}): {reason}",
             ))
             penalty_success = "Das Strafkonto des Mitglieds wurde entsprechend zurückgebucht."
         else:

@@ -37,7 +37,11 @@
         .brand-badge { width:32px; height:32px; border-radius:10px; display:flex; align-items:center; justify-content:center; background:#1f7a3a; color:white; text-decoration:none; }
         .brand-badge:hover { filter:brightness(1.08); transform:translateY(-1px); }
         .brand-logo-header { height:32px; width:auto; max-width:120px; border-radius:6px; }
-        .install-btn { display:none; font-size:0.72rem; font-weight:700; color:#fff; background:#1f7a3a; border:1px solid rgba(255,255,255,0.25); border-radius:999px; padding:4px 10px; cursor:pointer; white-space:nowrap; }
+        .brand-text { display:flex; flex-direction:column; align-items:flex-start; gap:5px; min-width:0; }
+        .brand-line { display:flex; align-items:center; flex-wrap:wrap; gap:0.55rem; }
+        /* Gleicher Gelbton wie der Update-Hinweis (.update-badge); steht in einer eigenen Zeile unter Name und Version */
+        .install-btn { display:none; font-size:0.74rem; font-weight:800; color:#3d2e00; background:#fbbf24; border:1px solid #f59e0b; border-radius:999px; padding:4px 12px; cursor:pointer; white-space:nowrap; }
+        .install-btn:hover { background:#f59e0b; }
         .install-btn.visible { display:inline-flex; }
         .brand-version { font-size:0.72rem; font-weight:700; color:#b8d7c1; background:rgba(255,255,255,0.10); border:1px solid rgba(255,255,255,0.12); border-radius:999px; padding:3px 7px; white-space:nowrap; }
         .database-selector { position:relative; display:inline-flex; align-items:center; }
@@ -223,12 +227,16 @@ border-left:6px solid #22c55e;
                 <span class="brand-badge" title="Kegelkasse">🎳</span>
             {% endif %}
 
-            <span>Kegelkasse</span>
-            <span class="brand-version">v{{ app_version }}</span>
-            <button type="button" id="installBtn" class="install-btn" title="Kegelkasse als App auf dem Handy installieren">📲 App installieren</button>
-            {% if update_available %}
-                <a href="{{ latest_release_url }}" target="_blank" rel="noopener" class="update-badge" title="Neue Version verfügbar, siehe Release-Hinweise auf GitHub">🔔 Update {{ latest_version }}</a>
-            {% endif %}
+            <div class="brand-text">
+                <div class="brand-line">
+                    <span>Kegelkasse</span>
+                    <span class="brand-version">v{{ app_version }}</span>
+                    {% if update_available %}
+                        <a href="{{ latest_release_url }}" target="_blank" rel="noopener" class="update-badge" title="Neue Version verfügbar, siehe Release-Hinweise auf GitHub">🔔 Update {{ latest_version }}</a>
+                    {% endif %}
+                </div>
+                <button type="button" id="installBtn" class="install-btn" title="Kegelkasse als App auf dem Handy installieren">📲 App installieren</button>
+            </div>
         </div>
 
         {% if current_user.is_authenticated and current_user.role in ["admin", "cashier", "auditor"] %}
@@ -548,7 +556,7 @@ if ("serviceWorker" in navigator) {
         if (isIOS) {
             alert("Zum Installieren: das Teilen-Symbol (Quadrat mit Pfeil nach oben, in Safari unten bzw. bei iPad oben, in Chrome/Firefox oben rechts) antippen und \"Zum Home-Bildschirm\" wählen.");
         } else if (/Firefox/.test(ua)) {
-            alert("Zum Installieren: oben rechts das Menü (⋮) öffnen und \"Installieren\" wählen.");
+            alert("Zum Installieren: oben rechts das Menü (⋮) öffnen, \"Mehr\" antippen und \"App zum Startbildschirm hinzufügen\" wählen.");
         } else {
             alert("Zum Installieren: im Browsermenü \"App installieren\" bzw. \"Zum Startbildschirm hinzufügen\" wählen.");
         }

@@ -691,6 +691,7 @@ class MemberPenaltyTransaction(db.Model):
     # cash_payment = Barzahlung am Kegelabend
     # bank_transfer = spätere Überweisung
     # cash_payment_void = Storno einer Barzahlung über das Kassenbuch (positiv)
+    # bank_transfer_void = Storno einer Strafgeld-Überweisung über das Kassenbuch (positiv)
     # adjustment = manuelle Korrektur
 
     # Positiv = offen / Forderung

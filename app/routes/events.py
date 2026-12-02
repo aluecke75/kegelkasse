@@ -856,7 +856,31 @@ def get_active_event():
     )
 
 
-def reset_event_bookings(event):
+EVENT_CASHBOOK_CATEGORIES = ("Barzahlung Strafen", "Bahnkosten")
+
+
+def event_cashbook_entries(event, include_void=False):
+    """Kassenbuch-Einträge, die automatisch aus der Abrechnung dieses Abends entstanden sind.
+
+    Es gibt keine feste Verknüpfung Abend <-> Kassenbuch; erkannt wird über Kategorie und
+    den Hinweis "Automatisch ...: Kegelabend #ID" in der Notiz (mit Wortgrenze, damit
+    #1 nicht #10 trifft).
+    """
+    marker = f"Kegelabend #{event.id}"
+    marker_pattern = re.compile(rf"Kegelabend #{event.id}(?!\d)")
+    query = CashbookEntry.query.filter(
+        CashbookEntry.category.in_(EVENT_CASHBOOK_CATEGORIES),
+        CashbookEntry.note.like(f"Automatisch%{marker}%"),
+    )
+    if not include_void:
+        query = query.filter(CashbookEntry.is_void == False)  # noqa: E712
+    return [
+        entry for entry in query.all()
+        if marker_pattern.search(entry.note or "")
+    ]
+
+
+def reset_event_bookings(event, reason="Neuabrechnung des Kegelabends"):
     MemberPenaltyTransaction.query.filter_by(event_id=event.id).delete()
 
     # Vorfilter per LIKE (nutzt einen Index/ist schnell), aber LIKE '%Kegelabend #1%'
@@ -874,6 +898,23 @@ def reset_event_bookings(event):
 
     for transaction in old_transactions:
         db.session.delete(transaction)
+
+    # Die zugehörigen Kassenbuch-Einträge als storniert markieren (nicht löschen, das
+    # Kassenbuch bleibt nachvollziehbar). Eine Gegenbuchung auf dem Konto ist nicht nötig:
+    # die ursprünglichen Kontobewegungen wurden oben gelöscht. Wurde ein Eintrag früher
+    # schon von Hand storniert, wird dessen Storno-Kontobewegung ebenfalls entfernt, sonst
+    # würde sie ohne ihr Gegenstück weiter im Kontostand stehen.
+    for entry in event_cashbook_entries(event, include_void=True):
+        if entry.is_void:
+            AccountTransaction.query.filter(
+                AccountTransaction.category == "cashbook_void",
+                AccountTransaction.description.like(f"Storno Kassenbuch #{entry.id}:%"),
+            ).delete(synchronize_session=False)
+            continue
+        entry.is_void = True
+        entry.voided_at = datetime.utcnow()
+        entry.voided_by_user_id = current_user.id if current_user.is_authenticated else None
+        entry.void_reason = f"{reason} (automatisch, {marker})"
 
 
 def clear_event_entry_values(event):
@@ -1174,7 +1215,7 @@ def event_detail(event_id):
                 flash("Bitte einen Grund für den ausgefallenen Kegelabend angeben.", "danger")
                 return redirect(url_for("event_detail", event_id=event.id))
 
-            reset_event_bookings(event)
+            reset_event_bookings(event, reason="Kegelabend ausgefallen")
             clear_event_entry_values(event)
             event.lane_cost_cents = 0
             event.status = "cancelled"
@@ -1391,6 +1432,17 @@ def event_detail(event_id):
                 )
                 db.session.add(lane_cashbook_entry)
                 db.session.flush()
+                # Belege, die an einem früher (bei Neuabrechnung) stornierten Bahnkosten-Eintrag
+                # dieses Abends hängen, wandern auf den neuen Eintrag.
+                old_lane_entry_ids = [
+                    entry.id for entry in event_cashbook_entries(event, include_void=True)
+                    if entry.is_void and entry.category == "Bahnkosten"
+                ]
+                if old_lane_entry_ids:
+                    Document.query.filter(
+                        Document.event_id == event.id,
+                        Document.cashbook_entry_id.in_(old_lane_entry_ids),
+                    ).update({"cashbook_entry_id": lane_cashbook_entry.id}, synchronize_session=False)
                 db.session.add(AccountTransaction(
                     account="cash",
                     category="lane_cost",
@@ -1543,7 +1595,7 @@ def event_detail(event_id):
 @role_required("admin")
 def event_delete(event_id):
     event = BowlingEvent.query.get_or_404(event_id)
-    reset_event_bookings(event)
+    reset_event_bookings(event, reason="Kegelabend gelöscht")
 
     participants = EventParticipant.query.filter_by(event_id=event.id).all()
     for participant in participants:
