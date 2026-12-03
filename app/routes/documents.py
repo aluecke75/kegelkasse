@@ -16,7 +16,8 @@ from services.settings import setting_value, set_setting_value
 from services.audit import audit_log, audit_value
 
 ALLOWED_DOCUMENT_EXTENSIONS = {"pdf", "jpg", "jpeg", "png", "gif", "webp", "doc", "docx", "xls", "xlsx", "txt", "csv", "json", "html", "htm", "rtf"}
-DEFAULT_DOCUMENT_CATEGORIES = ["Bahnrechnungen", "Kassenprüfung", "Jahresabschluss", "Kegeltour", "Historische Importdaten", "Vereinsunterlagen", "Sonstiges"]
+SHEET_DOCUMENT_CATEGORY = "Notfallbögen"
+DEFAULT_DOCUMENT_CATEGORIES = ["Bahnrechnungen", "Kassenprüfung", "Jahresabschluss", "Kegeltour", "Historische Importdaten", "Vereinsunterlagen", SHEET_DOCUMENT_CATEGORY, "Sonstiges"]
 DOCUMENT_DIR = get_document_dir(get_active_database_profile())
 
 

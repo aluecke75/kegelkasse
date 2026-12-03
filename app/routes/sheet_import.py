@@ -1,18 +1,28 @@
 """Ausgefüllten Notfallbogen hochladen, prüfen und als Kegelabend übernehmen.
 
 Es wird nichts verbucht: Der Abend landet im Schritt "Barzahlungen" des normalen Ablaufs,
-die gelesenen Zahlungen stehen dort nur als Vorschlag.
+die gelesenen Zahlungen stehen dort nur als Vorschlag. Das hochgeladene Original wird beim
+Übernehmen als Dokument zum Kegelabend abgelegt.
 """
+import io
 import json
+import re
+import secrets
+import shutil
+import tempfile
+import time
 from datetime import datetime
+from pathlib import Path
 
 from flask import request, flash, redirect, url_for, render_template
-from flask_login import login_required
+from flask_login import login_required, current_user
+from PIL import Image
 
 from extensions import app
 from auth import role_required
 from models import (
     db, AppSetting, Member, BowlingEvent, EventParticipant, EventEditLock, ParticipantPenalty, PenaltyType,
+    Document,
 )
 from services.audit import audit_log
 from services.emergency_sheet import AMOUNT_STEP_CENTS, ATTEND_KEYS
@@ -24,11 +34,68 @@ from routes.events import (
     get_or_create_participant_penalty, participant_penalty_cents,
 )
 from routes.penalty_balances import member_penalty_balance
+from routes.documents import DOCUMENT_DIR, SHEET_DOCUMENT_CATEGORY
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 PREFILL_KEY = "sheet_prefill_{}"
 STATUS_VALUES = ("present", "excused", "unexcused", "skip")
 PAID_VALUES = ("none", "evening", "all", "amount")
+# Zwischen Auslesen und Übernehmen liegt das Original hier, bewusst außerhalb der Dokumentenablage.
+PENDING_DIR = Path(tempfile.gettempdir()) / "kegelkasse_notfallboegen"
+PENDING_MAX_AGE_SECONDS = 7 * 24 * 3600
+PENDING_NAME = re.compile(r"[0-9a-f]{32}\.[a-z]{3,4}")
+SCAN_MIME_TYPES = {"pdf": "application/pdf", "jpg": "image/jpeg"}
+
+
+def _scan_suffix(data):
+    """Dateiendung nach dem Inhalt, nicht nach dem Namen der hochgeladenen Datei."""
+    if data[:5] == b"%PDF-":
+        return "pdf"
+    if data[:2] == b"\xff\xd8":
+        return "jpg"
+    with Image.open(io.BytesIO(data)) as image:
+        return image.format.lower()
+
+
+def keep_pending_scan(data):
+    """Hochgeladene Datei bis zum Übernehmen merken; liefert den Namen. Räumt Liegengebliebenes weg."""
+    PENDING_DIR.mkdir(parents=True, exist_ok=True)
+    for old in PENDING_DIR.iterdir():
+        if time.time() - old.stat().st_mtime > PENDING_MAX_AGE_SECONDS:
+            old.unlink(missing_ok=True)
+    name = f"{secrets.token_hex(16)}.{_scan_suffix(data)}"
+    (PENDING_DIR / name).write_bytes(data)
+    return name
+
+
+def pending_scan_path(name):
+    """Pfad zur gemerkten Datei oder None. Nur selbst vergebene Namen, kein Pfad von außen."""
+    if not isinstance(name, str) or not PENDING_NAME.fullmatch(name):
+        return None
+    path = PENDING_DIR / name
+    return path if path.is_file() else None
+
+
+def _add_scan_document(event, scan_path):
+    """Original in die Dokumentenablage kopieren und dem Abend zuordnen; liefert den Zielpfad."""
+    suffix = scan_path.suffix.lstrip(".")
+    stored_filename = f"{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(8)}.{suffix}"
+    DOCUMENT_DIR.mkdir(parents=True, exist_ok=True)
+    target = DOCUMENT_DIR / stored_filename
+    shutil.copyfile(scan_path, target)
+    db.session.add(Document(
+        title=f"Notfallbogen Kegelabend {event.event_date.strftime('%d.%m.%Y')}",
+        category=SHEET_DOCUMENT_CATEGORY,
+        document_date=event.event_date,
+        description="Ausgefülltes Original, beim Einlesen des Notfallbogens gespeichert.",
+        original_filename=f"Notfallbogen_{event.event_date.isoformat()}.{suffix}",
+        stored_filename=stored_filename,
+        mime_type=SCAN_MIME_TYPES.get(suffix, f"image/{suffix}"),
+        file_size=target.stat().st_size,
+        event_id=event.id,
+        uploaded_by_user_id=current_user.id,
+    ))
+    return target
 
 
 def sheet_prefill(event):
@@ -244,8 +311,9 @@ def parse_review_form(review, form):
     return {"event_date": event_date, "lane_cents": lane_cents, "participants": participants}, errors
 
 
-def create_event_from_sheet(data):
-    """Kegelabend anlegen und in den Schritt "Barzahlungen" setzen. ValueError mit Meldung bei Konflikt."""
+def create_event_from_sheet(data, scan_path):
+    """Kegelabend anlegen, Original ablegen und in den Schritt "Barzahlungen" setzen.
+    ValueError mit Meldung bei Konflikt."""
     from app import closed_year_block_message
 
     event_date = data["event_date"]
@@ -305,10 +373,16 @@ def create_event_from_sheet(data):
     set_setting_value(PREFILL_KEY.format(event.id), json.dumps({"date": event.event_date.isoformat(), "paid": prefill}))
     audit_log(
         "event", "event_imported_from_sheet", f"Kegelabend vom {event.event_date} aus Notfallbogen übernommen",
-        details=f"Teilnehmer: {len(created)}; vorgeschlagene Barzahlungen: {cents_to_euro(sum(prefill.values()))} €",
+        details=f"Teilnehmer: {len(created)}; vorgeschlagene Barzahlungen: {cents_to_euro(sum(prefill.values()))} €; Original unter Dokumente abgelegt",
         object_type="BowlingEvent", object_id=event.id,
     )
-    db.session.commit()
+    stored = _add_scan_document(event, scan_path)
+    try:
+        db.session.commit()
+    except Exception:
+        stored.unlink(missing_ok=True)
+        raise
+    scan_path.unlink(missing_ok=True)
     return event, sum(prefill.values())
 
 
@@ -330,7 +404,9 @@ def sheet_upload():
             flash("Die Datei ist größer als 25 MB.", "danger")
         else:
             try:
-                return _render_review(build_review(read_sheet(data)))
+                review = build_review(read_sheet(data))
+                review["scan"] = keep_pending_scan(data)
+                return _render_review(review)
             except SheetReadError as exc:
                 flash(str(exc), "danger")
         return redirect(url_for("sheet_upload"))
@@ -352,12 +428,16 @@ def sheet_apply():
     except (ValueError, KeyError, TypeError, AttributeError):
         flash("Die Prüfansicht ist abgelaufen oder unvollständig. Bitte den Bogen neu hochladen.", "danger")
         return redirect(url_for("sheet_upload"))
+    scan_path = pending_scan_path(review.get("scan"))
+    if not scan_path:
+        flash("Die hochgeladene Datei ist nicht mehr zwischengespeichert (schon übernommen oder Server neu gestartet). Bitte den Bogen neu hochladen.", "danger")
+        return redirect(url_for("sheet_upload"))
     if errors:
         return _render_review(review, errors)
     try:
-        event, paid_total = create_event_from_sheet(data)
+        event, paid_total = create_event_from_sheet(data, scan_path)
     except ValueError as exc:
         db.session.rollback()
         return _render_review(review, [str(exc)])
-    flash(f"Kegelabend übernommen, noch nichts verbucht. Bitte die Barzahlungen prüfen (Vorschlag zusammen {cents_to_euro(paid_total)} €) und verbuchen.", "success")
+    flash(f"Kegelabend übernommen, noch nichts verbucht. Bitte die Barzahlungen prüfen (Vorschlag zusammen {cents_to_euro(paid_total)} €) und verbuchen. Der Bogen liegt unter \"Dokumente\".", "success")
     return redirect(url_for("event_detail", event_id=event.id))

@@ -654,11 +654,16 @@ def build_event_protocol_pdf(event):
     cmds.append("0 g")
     y_val -= 8
 
+    # Teilgenommen haben nur Anwesende und Gäste, nicht die in der Tabelle mit aufgeführten Fehlenden.
+    attended = str(counts.get("present", 0) + guest_count)
+    if guest_count:
+        attended += f" (inkl. {guest_count} {guest_word})"
+
     summary_items = [
         ("BAHNKOSTEN DIESEN ABEND", f"{event.lane_cost_euro()} €"),
         ("STRAFEN & GEBÜHREN GESAMT", f"{cents_to_euro(total_penalty_cents)} €"),
         ("BARKASSE NACH DIESEM ABEND", f"{cents_to_euro(cash_after_cents)} €"),
-        ("TEILNEHMER GESAMT", str(len(rows))),
+        ("TEILNEHMER GESAMT", attended),
     ]
     cmds.append("0.14 0.16 0.11 RG")
     cmds.append("1 w")
@@ -1652,6 +1657,9 @@ def event_delete(event_id):
         db.session.delete(participant)
 
     EventEditLock.query.filter_by(event_id=event.id).delete()
+    # Dokumente (Bahnbeleg, Notfallbogen) bleiben erhalten, aber ohne Zuordnung: SQLite vergibt
+    # die Nummer eines gelöschten Abends erneut, sie würden sonst am nächsten Abend hängen.
+    Document.query.filter_by(event_id=event.id).update({"event_id": None}, synchronize_session=False)
     event_date = event.event_date
     db.session.delete(event)
     audit_log(

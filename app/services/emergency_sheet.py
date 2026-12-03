@@ -265,7 +265,7 @@ def build_emergency_sheet_pdf(club_name, members, penalty_types, rates, guest_pe
             cmds += _text(x + 4, 519, item["name"].upper()[:max_chars], 7, "F2")
             price = f"{cents_to_euro(item['amount_cents'])} €"
             if item["target_mode"] == "others":
-                price += ", andere zahlen"
+                price += ", alle anderen zahlen"
             cmds += _text(x + 4, 509, price[:int(layout["count_w"] / 3.2)], 6, "F1", 0.35)
             cmds += _code_cmds(x + 4, TYPE_CODE_Y, code_bits(item["id"], TYPE_ID_BITS), TYPE_ID_BITS + 2)
         for x, item in zip(layout["amount_x"], amount_types):

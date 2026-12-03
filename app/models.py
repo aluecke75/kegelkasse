@@ -860,6 +860,7 @@ class Document(db.Model):
             "Kegeltour": "🚌",
             "Historische Importdaten": "🗂️",
             "Vereinsunterlagen": "📄",
+            "Notfallbögen": "🆘",
             "Sonstiges": "📎",
             # ältere Kategorien bleiben aus Kompatibilitätsgründen lesbar
             "Kegelbahn-Rechnung": "🧾",

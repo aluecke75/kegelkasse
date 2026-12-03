@@ -1404,8 +1404,10 @@ def check_sheet_import(client):
     import pypdfium2 as pdfium
     from PIL import ImageDraw
 
-    from models import AppSetting, AuditLog, CashbookEntry, ParticipantPenalty
-    from routes.events import build_emergency_sheet
+    from models import AppSetting, AuditLog, CashbookEntry, Document, ParticipantPenalty
+    from routes.documents import DOCUMENT_DIR
+    from routes.events import build_emergency_sheet, build_event_protocol_pdf
+    from routes.sheet_import import pending_scan_path
     from services import emergency_sheet as sheet
     from services.sheet_reader import SheetReadError, read_sheet
 
@@ -1512,15 +1514,54 @@ def check_sheet_import(client):
         body = client.get(f"/events/{event_id}").get_data(as_text=True)
         shown = f"{paid / 100:.2f}".replace(".", ",")
         check("Bogen einlesen: Vorschlag steht im Barzahlungs-Feld", f'name="paid_{participant_id}" value="{shown}"' in body, shown)
-        r = client.post("/events/scan/apply", data=form)
+
+        with app.app_context():
+            documents = Document.query.filter_by(event_id=event_id).all()
+            document_ids = [d.id for d in documents]
+            original = documents[0] if len(documents) == 1 else None
+            check("Bogen einlesen: Original liegt unverändert als Dokument beim Abend",
+                  original is not None and original.category == "Notfallbögen" and original.document_date == day
+                  and (DOCUMENT_DIR / original.stored_filename).read_bytes() == png(crooked), f"{len(documents)} Dokumente")
+        check("Bogen einlesen: Zwischenlager ist wieder leer", pending_scan_path(review.get("scan")) is None)
+        if document_ids:
+            r = client.get(f"/documents/preview/{document_ids[0]}")
+            check("Bogen einlesen: Dokument-Vorschau zeigt das Original", r.status_code == 200 and r.data == png(crooked), f"Status {r.status_code}")
+            r.close()
+
+        r = client.post("/events/scan/apply", data=form, follow_redirects=True)
+        check("Bogen einlesen: zweites Absenden verlangt neuen Upload", "nicht mehr zwischengespeichert" in r.get_data(as_text=True))
+        r = client.post("/events/scan/apply", data={**form, "review": json.dumps({**review, "scan": "../../etc/passwd"})}, follow_redirects=True)
+        check("Bogen einlesen: fremder Dateipfad wird nicht angenommen", "nicht mehr zwischengespeichert" in r.get_data(as_text=True))
+        again = client.post("/events/scan", data={"sheet_file": (io.BytesIO(png(crooked)), "bogen.png")}, content_type="multipart/form-data")
+        second = re.search(r'name="review" value="([^"]*)"', again.get_data(as_text=True))
+        r = client.post("/events/scan/apply", data={**form, "review": html.unescape(second.group(1))})
         check("Bogen einlesen: derselbe Abend wird nicht doppelt angelegt", r.status_code == 200 and "schon einen Kegelabend" in r.get_data(as_text=True))
+
+        # Protokoll: "Teilnehmer gesamt" zählt Anwesende und Gäste, nicht die Fehlenden.
+        with app.app_context():
+            db.session.add(EventParticipant(event_id=event_id, guest_name="Testgast", status="guest"))
+            db.session.flush()
+            present = EventParticipant.query.filter_by(event_id=event_id, status="present").count()
+            listed = EventParticipant.query.filter_by(event_id=event_id).count()
+            protocol = pdfium.PdfDocument(build_event_protocol_pdf(db.session.get(BowlingEvent, event_id)))
+            text = protocol[len(protocol) - 1].get_textpage().get_text_range()
+            protocol.close()
+            db.session.rollback()
+        expected = f"{present + 1} (inkl. 1 Gast)"
+        check("Protokoll: Teilnehmer gesamt ohne Fehlende", expected in text and present + 1 < listed, f"erwartet {expected} von {listed}")
     finally:
         client.post(f"/events/{event_id}/delete", follow_redirects=True)
         with app.app_context():
             gone = db.session.get(BowlingEvent, event_id) is None
             prefill_gone = AppSetting.query.filter_by(key=f"sheet_prefill_{event_id}").count() == 0
-            AuditLog.query.filter(AuditLog.id > first_log_id, AuditLog.object_type.in_(("BowlingEvent", "Export"))).delete(synchronize_session=False)
+            leftovers = Document.query.filter(Document.category == "Notfallbögen", Document.document_date == day).all()
+            unlinked = bool(leftovers) and all(d.event_id is None for d in leftovers)
+            for document in leftovers:
+                (DOCUMENT_DIR / document.stored_filename).unlink(missing_ok=True)
+                db.session.delete(document)
+            AuditLog.query.filter(AuditLog.id > first_log_id, AuditLog.object_type.in_(("BowlingEvent", "Export", "document"))).delete(synchronize_session=False)
             db.session.commit()
+        check("Bogen einlesen: Löschen des Abends behält das Dokument ohne Zuordnung", unlinked)
         check("Selbsttest-Daten (Bogen einlesen) aufgeräumt, Vorschlag mit gelöscht", gone and prefill_gone)
 
 

@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.99.41
+
+- **Notfallbogen einlesen:** Der hochgeladene Scan oder das Foto wird beim Übernehmen unverändert
+  unter "Dokumente" abgelegt (neue Kategorie "Notfallbögen", dem Kegelabend zugeordnet). Wird die
+  Prüfansicht verworfen, wird nichts abgelegt.
+- **Notfallbogen:** Über den Spalten steht jetzt "alle anderen zahlen" statt "andere zahlen".
+- **Kegelabend-Protokoll:** "Teilnehmer gesamt" zählt nur Anwesende und Gäste (z. B. "7 (inkl.
+  1 Gast)") und nicht mehr die Fehlenden.
+- **Export:** Die grünen Knöpfe aller Karten stehen unten auf gleicher Höhe.
+- **Kegelabend löschen:** Zugeordnete Dokumente bleiben erhalten, verlieren aber die Zuordnung,
+  damit sie nicht an einem später angelegten Abend mit derselben Nummer hängen.
+
 ## v0.99.40
 
 - **Notfallbogen:** Neu unter "Export": eine Strichliste (PDF, A4 quer) zum Vorausdrucken, falls die
