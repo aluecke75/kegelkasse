@@ -150,6 +150,27 @@
 
     <section class="modern-card export-card">
         <div class="modern-header">
+            <div class="modern-icon">🆘</div>
+            <div>
+                <h2>Notfallbogen</h2>
+                <p>Strichliste mit allen aktiven Mitgliedern zum Vorausdrucken – falls die Kegelkasse am Kegelabend nicht erreichbar ist.</p>
+            </div>
+        </div>
+        <form method="get" action="{{ url_for('exports_download') }}">
+            <input type="hidden" name="type" value="emergency_sheet">
+            <label class="checkbox-row">
+                <input type="checkbox" name="include_balances" value="1">
+                <span>Offene Strafkonten mitdrucken (jeder am Tisch kann sie lesen)</span>
+            </label>
+            <p class="muted" style="margin:8px 0 0;">A4 quer. Nach Änderungen an Mitgliedern oder Preisen neu drucken.</p>
+            <div class="inline-actions" style="margin-top:12px;">
+                <button type="submit">Notfallbogen erstellen</button>
+            </div>
+        </form>
+    </section>
+
+    <section class="modern-card export-card">
+        <div class="modern-header">
             <div class="modern-icon">🎳</div>
             <div>
                 <h2>Kegelabend</h2>

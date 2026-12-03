@@ -1282,6 +1282,7 @@ import routes.monthly_contributions  # noqa: E402,F401  registriert /finance/mon
 
 
 import routes.events  # noqa: E402,F401  registriert /events*, /my-event*, /my-stats
+import routes.sheet_import  # noqa: E402,F401  registriert /events/scan*
 
 
 def migrate_backup_settings_to_developerkit():

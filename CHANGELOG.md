@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.99.40
+
+- **Notfallbogen:** Neu unter "Export": eine Strichliste (PDF, A4 quer) zum Vorausdrucken, falls die
+  Kegelkasse am Kegelabend nicht erreichbar ist. Enthält alle aktiven Mitglieder, Gastzeilen,
+  Anwesenheit, Ankreuzkästchen je Strafart, beim Geld Spiel Kästchen zu je 0,20 EUR, bei der
+  Barzahlung "Abend" / "alles" (jeweils mit Schreibfeld für Sonderfälle), Bahnkosten, Kassenstand,
+  Preise und Rechenregeln. Offene Strafkonten nur auf Wunsch (Häkchen, standardmäßig aus).
+  Nicht benötigte Felder bleiben leer; leere Bahnkosten bedeuten den üblichen Betrag. Das Datum wird
+  von Hand eingetragen, Bögen lassen sich also auf Vorrat drucken.
+- **Notfallbogen einlesen** (Kegelabende, Admin und Kassierer): Scan (PDF) oder Foto hochladen. Die
+  App rückt den Bogen gerade, erkennt Mitglieder und Strafarten über Punktcodes und zählt die Kreuze.
+  In der Prüfansicht werden unklare Felder gelb markiert und Handschrift als Bildausschnitt gezeigt
+  (zum Abtippen). Beim Übernehmen entsteht ein Kegelabend im Schritt "Barzahlungen"; "Abend" und
+  "alles" werden als Vorschlag ausgerechnet. Verbucht wird nichts, das bleibt beim normalen Ablauf.
+  Alles läuft lokal, ohne externen Dienst.
+- Neue Prüfungen `check_emergency_sheet`, `check_sheet_import`.
+
 ## v0.99.39
 
 Geld (Fehlerprüfung 2026-11-12, Funde K1, V1, V2, D22, K2, K3).

@@ -1,0 +1,150 @@
+{% extends "base.html" %}
+
+{% block content %}
+<style>
+    .scan-row { border:1px solid rgba(120,130,110,.35); border-radius:14px; padding:12px 14px; margin:10px 0; }
+    .scan-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(150px, 1fr)); gap:10px; align-items:end; }
+    .scan-grid label { margin:0; }
+    .scan-flag input:not([type="checkbox"]), .scan-flag select { border:2px solid #f59e0b !important; background:#fffbeb !important; color:#3d2e00 !important; }
+    .scan-crop { display:block; max-width:100%; max-height:70px; background:#fff; border:1px solid #cbd5c0; border-radius:6px; margin:4px 0; }
+    .scan-notes { margin:8px 0 0; padding-left:18px; color:#b45309; font-weight:700; }
+</style>
+
+<div class="page-header">
+    <div class="page-icon">📷</div>
+    <div>
+        <h1>Notfallbogen einlesen</h1>
+        <p>{% if review %}Prüfansicht: Gelb markierte Felder ansehen, Handschrift abtippen, dann übernehmen.{% else %}Ausgefüllten Bogen als Scan (PDF) oder Foto (JPG, PNG) hochladen.{% endif %}</p>
+    </div>
+</div>
+
+{% if not review %}
+<div class="modern-card">
+    <form method="post" enctype="multipart/form-data" action="{{ url_for('sheet_upload') }}">
+        <label>Datei
+            <input type="file" name="sheet_file" accept=".pdf,image/jpeg,image/png" required>
+        </label>
+        <p class="muted">Der ganze Bogen mit allen vier schwarzen Ecken muss sichtbar sein. Das Auslesen dauert einige Sekunden. Es wird noch nichts gespeichert.</p>
+        <div class="inline-actions" style="margin-top:12px;">
+            <button type="submit">Bogen auslesen</button>
+            <a class="button" href="{{ url_for('events') }}">Zurück</a>
+        </div>
+    </form>
+</div>
+{% else %}
+
+{% for message in errors %}
+    <div class="info-box" style="background:#fef2f2;border-color:#fecaca;color:#991b1b;"><div>⚠️</div><div>{{ message }}</div></div>
+{% endfor %}
+{% for message in review.warnings %}
+    <div class="info-box" style="background:#fff7ed;border-color:#fed7aa;color:#9a3412;"><div>⚠️</div><div>{{ message }}</div></div>
+{% endfor %}
+
+<form method="post" action="{{ url_for('sheet_apply') }}">
+    <input type="hidden" name="review" value="{{ review_json }}">
+
+    <div class="modern-card">
+        <h2>Der Abend</h2>
+        <div class="scan-grid">
+            <label class="scan-flag">Datum
+                {% if review.fields.date %}<img class="scan-crop" src="{{ review.fields.date }}" alt="Handschrift Datum">{% endif %}
+                <input type="date" name="event_date" value="{{ form.get('event_date', '') }}" required>
+            </label>
+            <label class="{% if review.fields.lane_cost %}scan-flag{% endif %}">Bahnkosten €
+                {% if review.fields.lane_cost %}<img class="scan-crop" src="{{ review.fields.lane_cost }}" alt="Handschrift Bahnkosten">{% endif %}
+                <input type="text" inputmode="decimal" autocomplete="off" name="lane_cost" value="{{ form.get('lane_cost', '' if review.fields.lane_cost else review.lane_default) }}" required>
+            </label>
+        </div>
+        {% for key, label in [('cash_taken', 'Bar eingenommen'), ('cash_counted', 'Kasse gezählt'), ('remarks', 'Bemerkungen')] %}
+            {% if review.fields[key] %}<p class="muted" style="margin:8px 0 0;">{{ label }} (zum Vergleichen):</p><img class="scan-crop" src="{{ review.fields[key] }}" alt="Handschrift {{ label }}">{% endif %}
+        {% endfor %}
+    </div>
+
+    <div class="modern-card">
+        <h2>Teilnehmer</h2>
+        <p class="muted">Erst die echten Beträge abtippen. Der Knopf setzt danach alle übrigen Handschrift-Felder (Striche) auf nichts.</p>
+        <div class="inline-actions">
+            <button type="button" id="dashesToZero">Übrige Handschrift-Felder sind nur Striche</button>
+        </div>
+        {% for row in review.rows %}
+            {% set key = row.key %}
+            <div class="scan-row">
+                <h3 style="margin:0 0 8px;">{{ row.name }}</h3>
+                <div class="scan-grid">
+                    {% if row.member_id %}
+                        {% set status = form.get(key ~ '_status', row.status) %}
+                        <label class="{% if row.status_flag %}scan-flag{% endif %}">Anwesenheit
+                            <select name="{{ key }}_status">
+                                {% if not status %}<option value="" selected>bitte wählen</option>{% endif %}
+                                {% for value, label in [('present', 'anwesend'), ('excused', 'entschuldigt'), ('unexcused', 'unentschuldigt'), ('skip', 'nicht übernehmen')] %}
+                                    <option value="{{ value }}" {% if status == value %}selected{% endif %}>{{ label }}</option>
+                                {% endfor %}
+                            </select>
+                        </label>
+                    {% else %}
+                        <label class="scan-flag">Gastname
+                            {% if row.name_crop %}<img class="scan-crop" src="{{ row.name_crop }}" alt="Handschrift Gastname">{% endif %}
+                            <input type="text" name="{{ key }}_name" value="{{ form.get(key ~ '_name', '') }}">
+                        </label>
+                        <label class="checkbox-row">
+                            <input type="checkbox" name="{{ key }}_include" value="1" {% if not form.get('review') or form.get(key ~ '_include') == '1' %}checked{% endif %}>
+                            <span>Gast übernehmen</span>
+                        </label>
+                    {% endif %}
+
+                    {% for item in row.counts %}
+                        <label class="{% if item.flag %}scan-flag{% endif %}">{{ review.count_types[loop.index0].name }}
+                            <input type="number" min="0" max="999" inputmode="numeric" name="{{ key }}_count_{{ item.id }}" value="{{ form.get(key ~ '_count_' ~ item.id, item.value) }}">
+                        </label>
+                    {% endfor %}
+
+                    {% for item in row.amounts %}
+                        <label class="{% if item.flag %}scan-flag{% endif %}">{{ review.amount_types[loop.index0].name }} €
+                            {% if item.crop %}<img class="scan-crop" src="{{ item.crop }}" alt="Handschrift Betrag">{% endif %}
+                            <input type="text" inputmode="decimal" autocomplete="off" {% if item.crop %}data-handwriting="amount"{% endif %} name="{{ key }}_amount_{{ item.id }}" value="{{ form.get(key ~ '_amount_' ~ item.id, item.value) }}">
+                        </label>
+                    {% endfor %}
+
+                    {% set paid = form.get(key ~ '_paid', row.paid) %}
+                    <label class="{% if row.paid_flag %}scan-flag{% endif %}">Bar bezahlt
+                        <select name="{{ key }}_paid" data-paid="{{ key }}">
+                            {% if not paid %}<option value="" selected>bitte wählen</option>{% endif %}
+                            {% for value, label in [('none', 'nichts'), ('evening', 'Abend'), ('all', 'alles'), ('amount', 'anderer Betrag')] %}
+                                <option value="{{ value }}" {% if paid == value %}selected{% endif %}>{{ label }}</option>
+                            {% endfor %}
+                        </select>
+                    </label>
+                    <label class="{% if row.paid_flag %}scan-flag{% endif %}">Betrag bar €
+                        {% if row.paid_crop %}<img class="scan-crop" src="{{ row.paid_crop }}" alt="Handschrift Barzahlung">{% endif %}
+                        <input type="text" inputmode="decimal" autocomplete="off" {% if row.paid_crop %}data-handwriting="paid" data-key="{{ key }}"{% endif %} name="{{ key }}_paid_amount" value="{{ form.get(key ~ '_paid_amount', '') }}" placeholder="nur bei anderem Betrag">
+                    </label>
+                </div>
+                {% if row.notes %}<ul class="scan-notes">{% for note in row.notes %}<li>{{ note }}</li>{% endfor %}</ul>{% endif %}
+            </div>
+        {% endfor %}
+    </div>
+
+    <div class="modern-card">
+        <p class="muted">Nach dem Übernehmen steht der Abend im Schritt "Barzahlungen". Verbucht wird erst dort.</p>
+        <div class="inline-actions">
+            <button type="submit">Als Kegelabend übernehmen</button>
+            <a class="button" href="{{ url_for('sheet_upload') }}">Verwerfen</a>
+        </div>
+    </div>
+</form>
+
+<script>
+    // Striche in Schreibfeldern: Felder ohne getippten Betrag auf "nichts" bzw. 0 setzen.
+    document.getElementById('dashesToZero').addEventListener('click', function () {
+        document.querySelectorAll('input[data-handwriting]').forEach(function (input) {
+            if (input.value.trim()) { return; }
+            if (input.dataset.handwriting === 'paid') {
+                document.querySelector('select[data-paid="' + input.dataset.key + '"]').value = 'none';
+            } else {
+                input.value = '0';
+            }
+        });
+    });
+</script>
+{% endif %}
+{% endblock %}

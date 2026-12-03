@@ -676,6 +676,32 @@ def exports_download():
     account = request.args.get("account", "all")
     member_scope = request.args.get("member_scope", "active")
 
+    if export_type == "emergency_sheet":
+        from routes.events import build_emergency_sheet
+
+        include_balances = request.args.get("include_balances") == "1"
+        try:
+            pdf = build_emergency_sheet(include_balances=include_balances)
+        except ValueError as exc:
+            flash(str(exc), "danger")
+            return redirect(url_for("exports_page"))
+
+        title = "Notfallbogen Kegelabend"
+        audit_log(
+            "system",
+            "export_created",
+            f"Export erstellt: {title}",
+            details=f"Bereich: {title}\nFormat: pdf\nOffene Strafkonten: {'ja' if include_balances else 'nein'}",
+            object_type="Export",
+            new_value=title,
+        )
+        db.session.commit()
+        return Response(
+            pdf,
+            mimetype="application/pdf",
+            headers={"Content-Disposition": f"attachment; filename={export_filename('kegelabend_notfallbogen', 'pdf')}"},
+        )
+
     if export_type == "event_protocol":
         try:
             event_id = int(request.args.get("event_id", ""))

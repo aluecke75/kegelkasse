@@ -18,6 +18,8 @@ from services.dates import add_month, last_weekday_of_month, nth_weekday_of_mont
 from services.money import cents_to_euro, form_euro_to_cents, round_to_ten_cents
 from services.audit import audit_log, audit_value, audit_diff_lines, event_status_label
 from services.settings import setting_value
+from services.emergency_sheet import build_emergency_sheet_pdf
+from services.pdf import get_logo_pdf_image
 from routes.cashbook import account_balance
 from routes.penalty_balances import member_penalty_balance
 from routes.documents import document_allowed, DOCUMENT_DIR
@@ -390,6 +392,44 @@ def event_export_candidates():
     return BowlingEvent.query.filter_by(status="closed").order_by(
         BowlingEvent.event_date.desc(), BowlingEvent.id.desc()
     ).all()
+
+
+def build_emergency_sheet(include_balances=False, printed_on=None):
+    """Notfallbogen mit den aktuell aktiven Mitgliedern, Strafarten und Preisen als PDF."""
+    from app import current_rate_cents, guest_penalties_charged
+
+    printed_on = printed_on or datetime.today().date()
+    # Gleiche Reihenfolge wie am Bildschirm (nach Vorname), damit sich der Bogen leicht nachtragen lässt.
+    active_members = sorted(
+        Member.query.filter_by(active=True).all(),
+        key=lambda m: ((m.first_name or m.nickname or m.last_name or "").casefold(), m.display_name().casefold()),
+    )
+    members = [
+        {
+            "id": member.id,
+            "name": member.display_name(),
+            "balance_cents": member_penalty_balance(member.id) if include_balances else 0,
+        }
+        for member in active_members
+    ]
+    penalty_types = [
+        {"id": p.id, "name": p.name, "kind": p.kind, "amount_cents": p.amount_cents, "target_mode": p.target_mode}
+        for p in active_penalty_types()
+    ]
+    rates = {
+        key: current_rate_cents(key, printed_on)
+        for key in ("guest_fee", "absence_excused", "absence_unexcused", "lane_cost_default")
+    }
+    return build_emergency_sheet_pdf(
+        setting_value("club_name", "Kegelkasse") or "Kegelkasse",
+        members,
+        penalty_types,
+        rates,
+        guest_penalties_charged(printed_on),
+        include_balances,
+        printed_on,
+        logo_image=get_logo_pdf_image(),
+    )
 
 
 def _pdf_check_mark_cmds(x, y, rgb):
@@ -881,6 +921,10 @@ def event_cashbook_entries(event, include_void=False):
 
 
 def reset_event_bookings(event, reason="Neuabrechnung des Kegelabends"):
+    from routes.sheet_import import clear_sheet_prefill
+
+    # Der Vorschlag aus dem Notfallbogen gilt nur bis zum ersten Verbuchen, Ausfall oder Löschen.
+    clear_sheet_prefill(event.id)
     MemberPenaltyTransaction.query.filter_by(event_id=event.id).delete()
 
     # Vorfilter per LIKE (nutzt einen Index/ist schnell), aber LIKE '%Kegelabend #1%'
@@ -1512,6 +1556,11 @@ def event_detail(event_id):
     for transaction in payment_transactions:
         if transaction.participant_id:
             paid_by_participant[transaction.participant_id] = paid_by_participant.get(transaction.participant_id, 0) + abs(transaction.amount_cents or 0)
+    if event.status == "settlement" and not payment_transactions:
+        # Aus dem Notfallbogen gelesene Barzahlungen als Vorschlag, verbucht ist noch nichts.
+        from routes.sheet_import import sheet_prefill
+
+        paid_by_participant = sheet_prefill(event) or paid_by_participant
 
     for participant in participants:
         penalty_values = {}

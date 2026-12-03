@@ -1339,6 +1339,191 @@ def check_penalty_bank_transfer(client):
     check("Selbsttest-Daten (Strafgeld-Überweisung) aufgeräumt", rest == 0 and bank_back, f"{rest} Reste, Bank wie vorher: {bank_back}")
 
 
+def check_emergency_sheet(client):
+    """Notfallbogen: Export-Kachel und PDF, nur aktive Mitglieder, Strafkonten nur auf Wunsch,
+    Punktcodes mit Paritätsbit, Kästchen bleiben in ihrer Spalte."""
+    from datetime import date
+    from models import AuditLog, Member, MemberPenaltyTransaction
+    from services.emergency_sheet import PAGE_W, build_layout, code_bits, guest_row_count
+
+    marker = "SELBSTTEST-NOTFALLBOGEN"
+    with app.app_context():
+        first_log_id = db.session.query(db.func.max(AuditLog.id)).scalar() or 0
+        active = Member(first_name="KKBogenAktiv", last_name="Test", active=True, joined_at=date(2026, 1, 1))
+        gone = Member(first_name="KKBogenWeg", last_name="Test", active=False, joined_at=date(2026, 1, 1))
+        db.session.add_all([active, gone])
+        db.session.flush()
+        db.session.add(MemberPenaltyTransaction(member_id=active.id, category="event_penalty", amount_cents=987_65, booking_date=date(2026, 1, 2), description=marker))
+        db.session.commit()
+        ids = (active.id, gone.id)
+
+    try:
+        page = client.get("/exports").get_data(as_text=True)
+        check("Notfallbogen: Kachel auf der Export-Seite, Häkchen Strafkonten standardmäßig aus",
+              "Notfallbogen erstellen" in page and 'name="include_balances" value="1">' in page)
+
+        r = client.get("/exports/download?type=emergency_sheet")
+        check("Notfallbogen: PDF wird erzeugt", r.status_code == 200 and r.mimetype == "application/pdf" and r.data.startswith(b"%PDF"), f"Status {r.status_code}")
+        check("Notfallbogen: aktives Mitglied drauf, inaktives nicht", b"KKBogenAktiv" in r.data and b"KKBogenWeg" not in r.data)
+        check("Notfallbogen: ohne Häkchen keine Strafkonten", b"NOCH OFFEN" not in r.data and b"987,65" not in r.data)
+
+        check("Notfallbogen: Kästchen 'Abend'/'alles' bei Bar bezahlt", b"(Abend)" in r.data and b"(alles)" in r.data)
+
+        r = client.get("/exports/download?type=emergency_sheet&include_balances=1")
+        check("Notfallbogen: mit Häkchen offene Strafkonten", r.status_code == 200 and b"NOCH OFFEN" in r.data and b"987,65" in r.data)
+
+        check("Notfallbogen: Punktcode mit Start- und Paritätsbit", code_bits(5, 4) == [1, 0, 1, 0, 1, 0] and code_bits(7, 4)[-1] == 1)
+        inside = True
+        for columns, amounts, balances in ((4, 1, False), (4, 1, True), (7, 2, True)):
+            layout = build_layout(columns, amounts, balances)
+            inside = inside and max(dx + w for dx, _, w, _ in layout["count_boxes"]) <= layout["count_w"]
+            inside = inside and max(dx + w for dx, _, w, _ in layout["amount_boxes"]) < layout["amount_field_dx"] < layout["amount_w"] - 10
+            inside = inside and layout["paid_boxes"][-1][0] + layout["paid_boxes"][-1][2] < layout["paid_field_x"]
+            inside = inside and layout["paid_x"] < PAGE_W
+        check("Notfallbogen: Kästchen bleiben in ihrer Spalte, auch bei mehr Strafarten", inside)
+        check("Notfallbogen: Gastzeilen füllen die Seite", [guest_row_count(n) for n in (10, 11, 12)] == [3, 2, 3])
+    finally:
+        with app.app_context():
+            MemberPenaltyTransaction.query.filter_by(description=marker).delete(synchronize_session=False)
+            Member.query.filter(Member.id.in_(ids)).delete(synchronize_session=False)
+            AuditLog.query.filter(AuditLog.id > first_log_id, AuditLog.new_value == "Notfallbogen Kegelabend").delete(synchronize_session=False)
+            db.session.commit()
+            rest = Member.query.filter(Member.id.in_(ids)).count()
+    check("Selbsttest-Daten (Notfallbogen) aufgeräumt", rest == 0, f"{rest} Reste")
+
+
+def check_sheet_import(client):
+    """Notfallbogen einlesen: künstlich ausgefüllten, schief "fotografierten" Bogen lesen,
+    über die Prüfansicht als Kegelabend im Schritt Barzahlungen übernehmen, nichts verbuchen."""
+    import html
+    import io
+    import json
+    import re
+    from datetime import date
+
+    import pypdfium2 as pdfium
+    from PIL import ImageDraw
+
+    from models import AppSetting, AuditLog, CashbookEntry, ParticipantPenalty
+    from routes.events import build_emergency_sheet
+    from services import emergency_sheet as sheet
+    from services.sheet_reader import SheetReadError, read_sheet
+
+    day = date(2098, 5, 5)
+    with app.app_context():
+        first_log_id = db.session.query(db.func.max(AuditLog.id)).scalar() or 0
+        pdf = build_emergency_sheet()
+        cashbook_before = CashbookEntry.query.count()
+    document = pdfium.PdfDocument(pdf)
+    scale = 3.5
+    image = document[0].render(scale=scale).to_pil().convert("L")
+    document.close()
+    empty = read_sheet(pdf)
+    count_n, amount_n = len(empty["count_ids"]), len(empty["amount_ids"])
+    marks = [g["count"] + g["unsure"] for r in empty["rows"] for g in [*r["counts"].values(), *r["amounts"].values()]]
+    check("Bogen einlesen: leerer Bogen ergibt keine Kreuze und keine Handschrift",
+          sum(marks) == 0 and not any(empty["fields"].values()) and not any(r["paid"]["field"] for r in empty["rows"]),
+          f"Kreuze {sum(marks)}, Felder {[k for k, v in empty['fields'].items() if v]}")
+
+    layout = sheet.build_layout(count_n, amount_n, False)
+    draw = ImageDraw.Draw(image)
+
+    def mark(row, column_x, box, filled=False):
+        x, dy, w, h = box
+        left, top_y = (column_x + x) * scale, (sheet.PAGE_H - (sheet.ROWS_TOP - row * sheet.ROW_H + dy + h)) * scale
+        right, bottom = left + w * scale, top_y + h * scale
+        if filled:
+            draw.rectangle((left + 2, top_y + 2, right - 2, bottom - 2), fill=40)
+        else:
+            draw.line((left + 2, top_y + 2, right - 1, bottom - 1), fill=40, width=3)
+            draw.line((left + 1, bottom - 2, right + 2, top_y - 1), fill=40, width=3)
+
+    for index in (0, 1, 2):
+        mark(0, layout["count_x"][0], layout["count_boxes"][index])
+    for index in range(4):
+        mark(0, layout["amount_x"][0], layout["amount_boxes"][index])
+    mark(0, 0, layout["attend_boxes"][0])
+    mark(0, 0, layout["paid_boxes"][0])
+    mark(1, 0, layout["attend_boxes"][1], filled=True)
+    mark(1, 0, layout["attend_boxes"][2])
+
+    def png(picture):
+        buffer = io.BytesIO()
+        picture.save(buffer, "PNG")
+        return buffer.getvalue()
+
+    crooked = image.rotate(1.6, expand=True, fillcolor=255)
+    for label, picture in (("schief", crooked), ("auf dem Kopf", crooked.rotate(180))):
+        result = read_sheet(png(picture))
+        first, second = result["rows"][0], result["rows"][1]
+        counts = [g["count"] for g in first["counts"].values()]
+        check(f"Bogen einlesen ({label}): Kreuze, Geld Spiel, Abend",
+              counts == [3] + [0] * (count_n - 1) and list(first["amounts"].values())[0]["count"] == 4
+              and first["attendance"]["present"] == "crossed" and first["paid"]["evening"] == "crossed" and first["paid"]["all"] == "empty",
+              f"{counts} {first['attendance']} {first['paid']['evening']}")
+        check(f"Bogen einlesen ({label}): ausgemaltes Kästchen zählt nicht",
+              second["attendance"] == {"present": "empty", "excused": "filled", "unexcused": "crossed"}, f"{second['attendance']}")
+
+    try:
+        read_sheet(png(image.crop((0, 0, image.width // 2, image.height))))
+        refused = False
+    except SheetReadError:
+        refused = True
+    check("Bogen einlesen: halber Bogen wird abgelehnt", refused)
+
+    r = client.post("/events/scan", data={"sheet_file": (io.BytesIO(png(crooked)), "bogen.png")}, content_type="multipart/form-data")
+    page = r.get_data(as_text=True)
+    found = re.search(r'name="review" value="([^"]*)"', page)
+    check("Bogen einlesen: Upload zeigt die Prüfansicht", r.status_code == 200 and "Prüfansicht" in page and found is not None, f"Status {r.status_code}")
+    if not found:
+        return
+    review = json.loads(html.unescape(found.group(1)))
+    form = {"review": json.dumps(review), "event_date": day.isoformat(), "lane_cost": "19,00"}
+    for row in review["rows"]:
+        key = row["key"]
+        form[f"{key}_status"] = row["status"] or "skip"
+        form[f"{key}_paid"] = row["paid"] or "none"
+        for item in row["counts"]:
+            form[f"{key}_count_{item['id']}"] = item["value"]
+        for item in row["amounts"]:
+            form[f"{key}_amount_{item['id']}"] = item["value"] or "0"
+
+    r = client.post("/events/scan/apply", data={**form, "event_date": ""})
+    check("Bogen einlesen: ohne Datum wird nichts angelegt", r.status_code == 200 and "Bitte das Datum" in r.get_data(as_text=True))
+    r = client.post("/events/scan/apply", data=form)
+    match = re.search(r"/events/(\d+)$", r.headers.get("Location", ""))
+    check("Bogen einlesen: Übernehmen legt den Abend an", r.status_code == 302 and match is not None, f"Status {r.status_code}")
+    if not match:
+        return
+    event_id = int(match.group(1))
+    try:
+        with app.app_context():
+            event = db.session.get(BowlingEvent, event_id)
+            person = EventParticipant.query.filter_by(event_id=event_id, member_id=review["rows"][0]["member_id"]).first()
+            quantities = {p.penalty_type_id: (p.quantity, p.amount_cents) for p in ParticipantPenalty.query.filter_by(participant_id=person.id)}
+            stored = AppSetting.query.filter_by(key=f"sheet_prefill_{event_id}").first()
+            paid = json.loads(stored.value)["paid"][str(person.id)] if stored else 0
+            check("Bogen einlesen: Schritt Barzahlungen, Bahnkosten und Strafen übernommen",
+                  event.status == "settlement" and event.lane_cost_cents == 1900
+                  and quantities[review["count_types"][0]["id"]][0] == 3 and quantities[review["amount_types"][0]["id"]][1] == 80)
+            check("Bogen einlesen: 'Abend' ergibt den errechneten Betrag als Vorschlag, nichts verbucht",
+                  paid > 0 and CashbookEntry.query.count() == cashbook_before, f"Vorschlag {paid}")
+            participant_id = person.id
+        body = client.get(f"/events/{event_id}").get_data(as_text=True)
+        shown = f"{paid / 100:.2f}".replace(".", ",")
+        check("Bogen einlesen: Vorschlag steht im Barzahlungs-Feld", f'name="paid_{participant_id}" value="{shown}"' in body, shown)
+        r = client.post("/events/scan/apply", data=form)
+        check("Bogen einlesen: derselbe Abend wird nicht doppelt angelegt", r.status_code == 200 and "schon einen Kegelabend" in r.get_data(as_text=True))
+    finally:
+        client.post(f"/events/{event_id}/delete", follow_redirects=True)
+        with app.app_context():
+            gone = db.session.get(BowlingEvent, event_id) is None
+            prefill_gone = AppSetting.query.filter_by(key=f"sheet_prefill_{event_id}").count() == 0
+            AuditLog.query.filter(AuditLog.id > first_log_id, AuditLog.object_type.in_(("BowlingEvent", "Export"))).delete(synchronize_session=False)
+            db.session.commit()
+        check("Selbsttest-Daten (Bogen einlesen) aufgeräumt, Vorschlag mit gelöscht", gone and prefill_gone)
+
+
 def check_audit_log_cleanup(client):
     """Revisionsprotokoll bereinigen: Aufbewahrungsfrist speichern, alte
     operative Einträge werden gelöscht, geschützte Kategorien bleiben
@@ -2158,6 +2343,8 @@ def run():
         check_event_cashbook_reset(client)
         check_annual_closing_cutoff(client)
         check_penalty_bank_transfer(client)
+        check_emergency_sheet(client)
+        check_sheet_import(client)
         check_audit_log_cleanup(client)
 
     check_pwa()

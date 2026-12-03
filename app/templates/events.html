@@ -36,6 +36,9 @@
                 <span class="muted">Nur Benutzer mit Schreibrechten können neue Abende anlegen.</span>
             {% endif %}
         {% endif %}
+        {% if current_user.role in ["admin", "cashier"] %}
+            <p style="margin-top:12px;"><a class="button" href="{{ url_for('sheet_upload') }}">📷 Notfallbogen einlesen</a></p>
+        {% endif %}
     </div>
 
     <div class="modern-card">

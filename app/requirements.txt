@@ -3,6 +3,9 @@ flask_sqlalchemy
 flask_login
 werkzeug
 pdfplumber
+# Notfallbogen einlesen (kommen auch mit pdfplumber, hier bewusst genannt)
+pillow
+pypdfium2
 
 # DeveloperKit (Benutzerverwaltung, Rollen, Theme, Logging, Datensicherung)
 # wird NICHT hier installiert, sondern in einer separaten Build-Stage im
