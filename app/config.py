@@ -72,6 +72,14 @@ def get_document_dir(profile=None):
     return Path(TEST_DATABASE_PROFILES[profile]["documents"])
 
 
+def is_demo_instance():
+    """Nur eine Demo darf Daten empfangen (und dabei überschrieben werden). Kennzeichnung bewusst
+    nur über den Betrieb (Docker-Umgebung oder Demo-Datenbankprofil), nicht über die Oberfläche."""
+    if os.getenv("KEGELKASSE_DEMO_INSTANCE", "").strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    return get_active_database_profile() == "demo"
+
+
 class Config:
     SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-change-me")
 

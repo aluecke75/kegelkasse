@@ -1,0 +1,85 @@
+{% extends "base.html" %}
+
+{% block content %}
+<div class="page-header">
+    <div class="page-icon">🔁</div>
+    <div>
+        <h1>Demo-Daten</h1>
+        <p>{% if is_demo %}Diese Demo kann die Daten der echten Kegelkasse empfangen.{% else %}Die Daten dieser Kegelkasse zum Testen in die Demo kopieren.{% endif %}</p>
+    </div>
+</div>
+
+{% if is_demo %}
+<div class="modern-card">
+    <h2>Datenempfang: {% if receiving %}eingeschaltet{% else %}ausgeschaltet{% endif %}</h2>
+    {% if received_at %}<p class="muted">Zuletzt Daten empfangen: {{ received_at[8:10] }}.{{ received_at[5:7] }}.{{ received_at[:4] }} um {{ received_at[11:16] }} Uhr.</p>{% endif %}
+
+    {% if new_key %}
+        <label>Schlüssel für die echte Kegelkasse (wird nur jetzt angezeigt)
+            <input type="text" readonly value="{{ new_key }}" onclick="this.select()">
+        </label>
+        <p class="muted">Kopieren und in der echten Kegelkasse unter "Administration → Demo-Daten" eintragen.</p>
+    {% endif %}
+
+    <p class="muted">Wer den Schlüssel kennt, kann die Daten dieser Demo überschreiben. Die echte Kegelkasse lässt sich damit nicht verändern.</p>
+    <form method="post">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="inline-actions">
+            <button type="submit" name="form_action" value="enable" {% if receiving %}onclick="return confirm('Neuen Schlüssel erzeugen? Der bisherige gilt dann nicht mehr.')"{% endif %}>{% if receiving %}Neuen Schlüssel erzeugen{% else %}Empfang einschalten{% endif %}</button>
+            {% if receiving %}<button type="submit" name="form_action" value="disable">Empfang ausschalten</button>{% endif %}
+        </div>
+    </form>
+</div>
+
+{% else %}
+<div class="modern-card">
+    <h2>1. Verbindung zur Demo (einmal einrichten)</h2>
+    <p class="muted">Zuerst in der Demo unter "Administration → Demo-Daten" den Empfang einschalten. Den dort angezeigten Schlüssel hier eintragen.</p>
+    <form method="post">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label>Adresse der Demo
+            <input type="url" name="demo_url" value="{{ demo_url }}" required>
+        </label>
+        <p class="muted">Läuft die Demo im selben Docker-Projekt, passt die vorausgefüllte Adresse. Sonst z. B. http://192.168.1.10:8092; über das Internet nur mit https.</p>
+        <label>Schlüssel der Demo
+            <input type="password" name="demo_key" autocomplete="off" placeholder="{% if has_key %}gespeichert, nur zum Ändern ausfüllen{% else %}aus der Demo hierher kopieren{% endif %}">
+        </label>
+        <div class="inline-actions" style="margin-top:12px;">
+            <button type="submit" name="form_action" value="save">Speichern</button>
+            <button type="submit" name="form_action" value="test">Speichern und Verbindung testen</button>
+        </div>
+    </form>
+</div>
+
+<div class="modern-card">
+    <h2>2. Daten kopieren</h2>
+    <p><strong>Wird kopiert:</strong> Mitglieder, Benutzer mit ihren Passwörtern und Rollen, Kegelabende, Strafen, Preise, Kassenbuch, Konten, Beiträge, Zinsen, Abschlüsse, Prüfungen, Revisionsprotokoll, Vereinsname.</p>
+    <p><strong>Die Demo behält ihr Eigenes:</strong> Logo, Mail-Einstellungen, Einstellungen der Datensicherung, vorhandene Sicherungen.</p>
+    <p><strong>Wird nie übertragen:</strong> Zugangsdaten für Mail und Cloud, offene Passwort-Reset-Links.</p>
+    <form method="post" id="sendForm">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="form_action" value="send">
+        <label class="checkbox-row">
+            <input type="checkbox" name="include_documents" value="1" checked>
+            <span>Dokumente mitkopieren (Belege, Kontoauszüge, Notfallbögen)</span>
+        </label>
+        <p class="muted">Ohne Häkchen behält die Demo ihre bisherigen Dateien; neuere Dokumente fehlen dort dann.</p>
+        <div class="inline-actions" style="margin-top:12px;">
+            <button type="submit" id="sendButton" {% if not has_key %}disabled{% endif %}>Daten in die Demo kopieren</button>
+        </div>
+        {% if not has_key %}<p class="muted">Erst nach dem Eintragen des Schlüssels möglich.</p>{% endif %}
+    </form>
+</div>
+<script>
+    document.getElementById('sendForm').addEventListener('submit', function (event) {
+        if (!confirm('Die Daten in der Demo werden überschrieben. Diese Kegelkasse wird nicht verändert. Jetzt kopieren?')) {
+            event.preventDefault();
+            return;
+        }
+        var button = document.getElementById('sendButton');
+        button.disabled = true;
+        button.textContent = 'Wird kopiert, das kann ein paar Minuten dauern …';
+    });
+</script>
+{% endif %}
+{% endblock %}

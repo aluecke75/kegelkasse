@@ -89,6 +89,9 @@ services:
       ADMIN_USERNAME: ${ADMIN_USERNAME}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD}
       SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
+      # Kennzeichnet diesen Container als Demo: nur er darf unter "Administration -> Demo-Daten"
+      # Daten der echten Kasse empfangen (und dabei überschrieben werden). Nie beim Dienst oben setzen.
+      KEGELKASSE_DEMO_INSTANCE: "1"
 
     volumes:
 

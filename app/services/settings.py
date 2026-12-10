@@ -46,6 +46,7 @@ def is_secret_setting_key(key):
 
     exact_secret_keys = {
         "mail_password",
+        "backup_webdav_url",  # kann Zugangsdaten in der Adresse enthalten
         "backup_webdav_password",
         "dropbox_token",
         "dropbox_access_token",
@@ -75,6 +76,12 @@ def is_secret_setting_key(key):
         "refresh_token",
         "api_key",
         "client_secret",
+        # Auch Kennungen eines Zugangs: App-Schlüssel, Client-ID, Benutzer- und Kontoname.
+        "_key",
+        "client_id",
+        "username",
+        "account_label",
+        "passwort",
     )
     return any(fragment in key for fragment in secret_fragments)
 

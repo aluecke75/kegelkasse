@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.99.42
+
+- **Sicherheit, Vereins-Export:** Die ZIP enthielt trotz gegenteiligem Hinweis Zugangsdaten der
+  Datensicherung (Dropbox-Schlüssel und -Tokens, Backup-Verschlüsselungspasswort), außerdem offene
+  Passwort-Reset-Links und den Mail-Benutzernamen. Jetzt werden alle Zugangsdaten geleert, Mail-Versand
+  und Zusatz-Sicherungsziel im Export ausgeschaltet, Reset-Links entfernt und die Datei neu geschrieben.
+  **Wer einen früher erstellten Vereins-Export weitergegeben hat, sollte die Cloud-Verbindung trennen,
+  neu verbinden und das Verschlüsselungspasswort ändern.**
+- **Vereins-Import:** Die Vorschau zeigt wieder die Anzahlen (Mitglieder, Kegelabende usw.).
+- **Neu: Demo-Daten** (Administration → Demo-Daten): Die echte Kasse kopiert ihre Daten per Knopfdruck
+  über das Netz in eine Demo-Installation, Dokumente per Häkchen (standardmäßig an). Die Demo behält
+  Logo, Mail- und Sicherungseinstellungen und sichert vorher ihren Stand; Zugangsdaten werden nicht
+  übertragen. Einmalig: in der Demo den Empfang einschalten, den Schlüssel in der echten Kasse
+  eintragen (Adresse im selben Docker-Projekt: `http://kegelkasse-demo:5000`). Über das Internet nur
+  mit https. Nach einer Übernahme müssen sich alle in der Demo neu anmelden.
+- **compose.yml:** Der Demo-Dienst trägt `KEGELKASSE_DEMO_INSTANCE: "1"`. Nur eine so gekennzeichnete
+  Instanz (oder eine mit Demo-Datenbankprofil) nimmt Daten an. Bei einer eigenen compose-Datei die
+  Zeile beim Demo-Dienst ergänzen.
+
 ## v0.99.41
 
 - **Notfallbogen einlesen:** Der hochgeladene Scan oder das Foto wird beim Übernehmen unverändert

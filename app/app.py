@@ -24,12 +24,13 @@ from io import StringIO, BytesIO
 from email.message import EmailMessage
 from sqlalchemy import or_
 
-from flask import render_template, redirect, url_for, request, flash, jsonify, send_file, Response, abort, after_this_request
+from flask import render_template, redirect, url_for, request, flash, jsonify, send_file, Response, abort, after_this_request, session
 from flask_login import (
     login_user,
     logout_user,
     login_required,
     current_user,
+    user_logged_in,
 )
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
@@ -243,7 +244,16 @@ def load_user(user_id):
     # Sitzungscookie noch gültig wäre.
     if user is not None and not user.active:
         return None
+    # Nach einer Datenübernahme in die Demo stehen andere Konten in der Datenbank: eine alte
+    # Sitzung könnte sonst unter derselben Nummer als jemand anderes weiterlaufen.
+    if user is not None and session.get("data_stamp", "") != setting_value("demo_data_stamp", ""):
+        return None
     return user
+
+
+@user_logged_in.connect_via(app)
+def remember_data_stamp(sender, user, **extra):
+    session["data_stamp"] = setting_value("demo_data_stamp", "")
 
 
 def installation_needs_setup():
@@ -1283,6 +1293,7 @@ import routes.monthly_contributions  # noqa: E402,F401  registriert /finance/mon
 
 import routes.events  # noqa: E402,F401  registriert /events*, /my-event*, /my-stats
 import routes.sheet_import  # noqa: E402,F401  registriert /events/scan*
+import routes.demo_transfer  # noqa: E402,F401  registriert /admin/demo-transfer, /demo-transfer/*
 
 
 def migrate_backup_settings_to_developerkit():
@@ -1320,11 +1331,21 @@ def migrate_backup_settings_to_developerkit():
     db.session.commit()
 
 
-with app.app_context():
+def prepare_database():
+    """Schema und Grunddaten auf den Stand dieser Version bringen: beim Start und nachdem die Demo
+    eine fremde Datenbank übernommen hat."""
     db.create_all()
     ensure_interest_booking_cancel_columns()
     migrate_schema_extensions()
     migrate_backup_settings_to_developerkit()
+    create_default_rates()
+    migrate_viewer_roles_to_member()
+    create_default_penalty_types()
+    migrate_old_participant_fields_to_dynamic_penalties()
+
+
+with app.app_context():
+    prepare_database()
 
     # Öffentliche-Version-Basis: Bei einer leeren Installation wird kein versteckter
     # Standard-Admin mehr erzeugt. Stattdessen führt /setup durch die Ersteinrichtung.
@@ -1333,11 +1354,6 @@ with app.app_context():
             app.config["ADMIN_USERNAME"],
             app.config["ADMIN_PASSWORD"],
         )
-
-    create_default_rates()
-    migrate_viewer_roles_to_member()
-    create_default_penalty_types()
-    migrate_old_participant_fields_to_dynamic_penalties()
 
 
 if __name__ == "__main__":

@@ -39,12 +39,23 @@ def check(name, passed, detail=""):
     print(f"[{status}] {name}" + (f" - {detail}" if detail and not passed else ""))
 
 
+def fake_login(sess, user_id):
+    """Sitzung wie nach einer Anmeldung, siehe app.load_user (auch nach einer Datenübernahme in die Demo)."""
+    from services.settings import setting_value
+
+    with app.app_context():
+        stamp = setting_value("demo_data_stamp", "")
+    sess["_user_id"] = str(user_id)
+    sess["data_stamp"] = stamp
+
+
 GET_ROUTES = [
     "/", "/account", "/admin", "/branding/logo",
     "/documents", "/documents/download/1", "/documents/preview/1",
     "/verwaltung/backups/", "/import-export", "/members", "/members/new", "/members/1/edit",
     "/settings/rates", "/settings/event-rhythm", "/settings/rates/new",
     "/settings/penalty-types", "/settings/penalty-types/new", "/settings/penalty-types/1/edit",
+    "/admin/demo-transfer",
     "/cashbook/opening-balances", "/search", "/search?q=a", "/annual-closings",
     "/cash-audits", "/interest", "/cashbook", "/settings/finance",
     "/finance/monthly-bank-closing", "/finance/monthly-contributions",
@@ -371,7 +382,7 @@ def check_csv_import_review(client):
         # gesetzt war). Stattdessen: Session desselben Clients kurz umschalten, danach
         # zurück auf admin, damit die nachfolgenden Prüfungen unverändert weiterlaufen.
         with client.session_transaction() as sess:
-            sess["_user_id"] = str(auditor.id)
+            fake_login(sess, auditor.id)
             sess["_fresh"] = True
         r = client.get(f"/finance/monthly-bank-closing/csv-import?month={month_value}")
         body = r.data.decode("utf-8")
@@ -382,7 +393,7 @@ def check_csv_import_review(client):
         )
         check("Kassenprüfer: sieht die gebuchte Kategorie 'Bahnkosten' trotzdem im Klartext", "Bahnkosten" in body)
         with client.session_transaction() as sess:
-            sess["_user_id"] = str(admin_for_restore.id)
+            fake_login(sess, admin_for_restore.id)
             sess["_fresh"] = True
 
     # Idempotenz: erneutes Übernehmen derselben Zeile darf nicht doppelt buchen.
@@ -666,7 +677,7 @@ def check_event_view_no_side_effects(client):
 
     def open_as(user_id, event_id):
         with client.session_transaction() as sess:
-            sess["_user_id"] = str(user_id)
+            fake_login(sess, user_id)
             sess["_fresh"] = True
         return client.get(f"/events/{event_id}")
 
@@ -690,7 +701,7 @@ def check_event_view_no_side_effects(client):
     check("T5: offener Abend ohne Teilnehmer bekommt sie für Admin weiterhin (Fallback)", r.status_code == 200 and got == member_count and got > 0, f"Status {r.status_code}, {got} von {member_count}")
 
     with client.session_transaction() as sess:
-        sess["_user_id"] = str(admin_id)
+        fake_login(sess, admin_id)
         sess["_fresh"] = True
 
     with app.app_context():
@@ -1565,6 +1576,193 @@ def check_sheet_import(client):
         check("Selbsttest-Daten (Bogen einlesen) aufgeräumt, Vorschlag mit gelöscht", gone and prefill_gone)
 
 
+def check_export_without_credentials(client):
+    """Vereins-Export: keine Zugangsdaten in der Datei (auch nicht in freien Bereichen der
+    SQLite-Datei), die laufende Datenbank bleibt unverändert, die Importvorschau zählt richtig."""
+    import io
+    import sqlite3
+    import tempfile
+    import zipfile
+    from pathlib import Path
+
+    from developerkit.backup.models import setting as dk_setting, set_setting as dk_set_setting
+    from models import AuditLog, Member, PasswordResetToken
+    from routes.backups import validate_club_export_zip
+    from services.settings import setting_value, set_setting_value
+
+    own_keys = ("mail_password", "mail_username", "mail_enabled", "backup_dropbox_app_key", "dropbox_account_label")
+    dk_keys = ("dropbox_refresh_token", "backup_dropbox_app_secret", "backup_encryption_password", "backup_extra_target_enabled")
+    marker = "GEHEIM-SELBSTTEST-"
+    with app.app_context():
+        first_log_id = db.session.query(db.func.max(AuditLog.id)).scalar() or 0
+        old_own = {k: setting_value(k, "") for k in own_keys}
+        old_dk = {k: dk_setting(k) for k in dk_keys}
+        for key in own_keys:
+            set_setting_value(key, "1" if key.endswith("enabled") else marker + key)
+        for key in dk_keys:
+            dk_set_setting(key, "1" if key.endswith("enabled") else marker + "dk-" + key)
+        user_id = User.query.filter_by(role="admin", active=True).first().id
+        db.session.add(PasswordResetToken(user_id=user_id, token=marker + "reset", expires_at=datetime.utcnow() + timedelta(hours=1)))
+        db.session.commit()
+        member_count = Member.query.count()
+    try:
+        r = client.get("/club/export/download")
+        with zipfile.ZipFile(io.BytesIO(r.data)) as archive, tempfile.TemporaryDirectory() as work:
+            raw = archive.read("kegelkasse.db")
+            settings_json = archive.read("app_settings.json")
+            package = Path(work) / "export.zip"
+            package.write_bytes(r.data)
+            database = Path(work) / "kegelkasse.db"
+            database.write_bytes(raw)
+            con = sqlite3.connect(str(database))
+            tokens = con.execute("SELECT COUNT(*) FROM password_reset_tokens").fetchone()[0]
+            switches = dict(con.execute("SELECT key, value FROM developerkit_backup_settings WHERE key='backup_extra_target_enabled'"))
+            con.close()
+            with app.app_context():
+                preview = validate_club_export_zip(package)
+        check("Vereins-Export: keine Zugangsdaten in der Datenbankdatei", marker.encode() not in raw, f"{raw.count(marker.encode())} Fundstellen")
+        check("Vereins-Export: keine Zugangsdaten in app_settings.json", marker.encode() not in settings_json)
+        check("Vereins-Export: Reset-Links entfernt, Zusatzziel ausgeschaltet", tokens == 0 and switches.get("backup_extra_target_enabled") == "0", f"{tokens} {switches}")
+        check("Vereins-Import: Vorschau zählt die Mitglieder", preview["counts"].get("member") == member_count, f"{preview['counts']}")
+        with app.app_context():
+            check("Vereins-Export: laufende Datenbank unverändert",
+                  setting_value("mail_password") == marker + "mail_password" and dk_setting("dropbox_refresh_token") == marker + "dk-dropbox_refresh_token")
+    finally:
+        with app.app_context():
+            for key, value in old_own.items():
+                set_setting_value(key, value)
+            for key, value in old_dk.items():
+                dk_set_setting(key, value or "")
+            PasswordResetToken.query.filter(PasswordResetToken.token == marker + "reset").delete()
+            AuditLog.query.filter(AuditLog.id > first_log_id, AuditLog.object_type == "ClubExport").delete(synchronize_session=False)
+            db.session.commit()
+
+
+def check_demo_transfer(client):
+    """Echte Daten in die Demo: Empfang nur mit Schlüssel und nur auf einer Demo; die Demo behält
+    ihre eigenen Einstellungen, alte Sitzungen werden abgemeldet."""
+    import io
+    import json
+    import re
+    import sqlite3
+    import tempfile
+    import zipfile
+    from pathlib import Path
+
+    import routes.demo_transfer as pages
+    from config import get_document_dir
+    from developerkit.backup.models import setting as dk_setting, set_setting as dk_set_setting
+    from models import AuditLog
+    from services.demo_transfer import KEY_HEADER, TransferError, build_package, check_demo_url
+    from services.settings import setting_value, set_setting_value
+
+    watched = ("club_name", "mail_from_name", "logo_display_mode", "demo_receive_key_hash", "demo_data_stamp", "demo_data_received_at")
+    with app.app_context():
+        first_log_id = db.session.query(db.func.max(AuditLog.id)).scalar() or 0
+        before = {k: setting_value(k, "") for k in watched}
+        old_dk = dk_setting("backup_keep_count")
+        set_setting_value("mail_from_name", "EIGEN-der-Demo")
+        set_setting_value("logo_display_mode", before["logo_display_mode"] or "none")
+        set_setting_value("demo_receive_key_hash", "")
+        dk_set_setting("backup_keep_count", "17")
+        db.session.commit()
+        own_logo_mode = setting_value("logo_display_mode", "")
+    extra_file = get_document_dir() / "selbsttest_demo_uebertragung.txt"
+    machine = app.test_client()
+    try:
+        check("Demo-Daten: ohne eingeschalteten Empfang abgelehnt", machine.get("/demo-transfer/ping", headers={KEY_HEADER: "x" * 40}).status_code == 403)
+        page = client.get("/admin/demo-transfer").get_data(as_text=True)
+        token = re.search(r'name="csrf_token" value="([^"]+)"', page)
+        check("Demo-Daten: Demo zeigt die Empfangsseite", "Datenempfang" in page and token is not None)
+        r = client.post("/admin/demo-transfer", data={"form_action": "enable"})
+        check("Demo-Daten: Formular ohne Merkmal abgelehnt", r.status_code == 400, f"Status {r.status_code}")
+        page = client.post("/admin/demo-transfer", data={"form_action": "enable", "csrf_token": token.group(1)}).get_data(as_text=True)
+        found = re.search(r'readonly value="([A-Za-z0-9_-]{40,})"', page)
+        check("Demo-Daten: Einschalten zeigt einmalig den Schlüssel", found is not None)
+        key = found.group(1)
+        headers = {KEY_HEADER: key}
+        check("Demo-Daten: falscher Schlüssel abgelehnt", machine.get("/demo-transfer/ping", headers={KEY_HEADER: key[::-1]}).status_code == 403)
+        check("Demo-Daten: richtiger Schlüssel angenommen", machine.get("/demo-transfer/ping", headers=headers).get_json().get("ok") is True)
+
+        with tempfile.TemporaryDirectory() as work:
+            package = Path(work) / "paket.zip"
+            with app.app_context():
+                extra_file.parent.mkdir(parents=True, exist_ok=True)
+                extra_file.write_text("nur im Paket")
+                build_package(package, True)
+                extra_file.unlink()
+            with zipfile.ZipFile(package) as archive:
+                files = {n: archive.read(n) for n in archive.namelist()}
+            database = Path(work) / "kegelkasse.db"
+            database.write_bytes(files["kegelkasse.db"])
+            con = sqlite3.connect(str(database))
+            local = con.execute("SELECT COUNT(*) FROM app_settings WHERE key LIKE 'mail_%' OR key LIKE 'demo_%' OR key='logo_display_mode'").fetchone()[0]
+            dk_rows = con.execute("SELECT COUNT(*) FROM developerkit_backup_settings").fetchone()[0]
+            check("Demo-Daten: Paket enthält keine Betriebseinstellungen", local == 0 and dk_rows == 0, f"{local} {dk_rows}")
+            con.execute("DELETE FROM app_settings WHERE key='club_name'")
+            con.execute("INSERT INTO app_settings (key, value) VALUES ('club_name', 'Verein aus dem Paket')")
+            con.execute("INSERT INTO app_settings (key, value) VALUES ('mail_from_name', 'FREMD')")
+            con.commit()
+            con.close()
+
+            def pack(**changes):
+                buffer = io.BytesIO()
+                with zipfile.ZipFile(buffer, "w") as archive:
+                    for name, content in {**files, "kegelkasse.db": database.read_bytes(), **changes}.items():
+                        archive.writestr(name, content)
+                return buffer.getvalue()
+
+            def send(data):
+                return machine.post("/demo-transfer/receive", headers=headers, data=data, content_type="application/zip")
+
+            info = json.loads(files["demo_info.json"])
+            r = send(pack(**{"demo_info.json": json.dumps({**info, "app_version": "999.0.0"})}))
+            check("Demo-Daten: Paket einer neueren Version abgelehnt", r.status_code == 409 and "älter" in r.get_json()["message"], f"Status {r.status_code}")
+            r = send(pack(**{"documents/../../ausbruch.txt": b"x"}))
+            check("Demo-Daten: Paket mit Pfad nach draußen abgelehnt", r.status_code == 409, f"Status {r.status_code}")
+            check("Demo-Daten: beliebige Datei abgelehnt", send(b"kein zip").status_code == 409)
+            with app.app_context():
+                check("Demo-Daten: nach Ablehnungen nichts verändert", setting_value("club_name", "") == before["club_name"])
+
+            original_gate = pages.is_demo_instance
+            pages.is_demo_instance = lambda: False
+            try:
+                check("Demo-Daten: eine echte Kasse nimmt nichts an", send(pack()).status_code == 403)
+            finally:
+                pages.is_demo_instance = original_gate
+
+            r = send(pack())
+            answer = r.get_json() or {}
+            check("Demo-Daten: Übernahme gelingt", r.status_code == 200 and answer.get("ok") is True and answer["counts"]["Mitglieder"] > 0, f"{r.status_code} {answer}")
+            with app.app_context():
+                check("Demo-Daten: Daten aus dem Paket sind da", setting_value("club_name", "") == "Verein aus dem Paket" and extra_file.read_text() == "nur im Paket")
+                check("Demo-Daten: Demo behält Mail, Logo-Anzeige, Datensicherung und Empfang",
+                      setting_value("mail_from_name", "") == "EIGEN-der-Demo" and setting_value("logo_display_mode", "") == own_logo_mode
+                      and dk_setting("backup_keep_count") == "17" and bool(setting_value("demo_receive_key_hash", "")))
+            r = client.get("/admin/demo-transfer")
+            check("Demo-Daten: alte Sitzung ist abgemeldet", r.status_code == 302 and "/login" in r.headers.get("Location", ""), f"Status {r.status_code}")
+
+        def refused(url):
+            try:
+                check_demo_url(url)
+                return False
+            except TransferError:
+                return True
+
+        check("Demo-Daten: http nur im eigenen Netz",
+              refused("http://8.8.8.8:8092") and refused("ftp://192.168.1.10") and refused("http://a:b@192.168.1.10")
+              and not refused("http://192.168.1.10:8092") and not refused("https://demo.example.org"))
+    finally:
+        extra_file.unlink(missing_ok=True)
+        with app.app_context():
+            for name, value in before.items():
+                set_setting_value(name, value)
+            dk_set_setting("backup_keep_count", old_dk or "")
+            AuditLog.query.filter(AuditLog.id > first_log_id, AuditLog.object_type == "ClubImport").delete(synchronize_session=False)
+            AuditLog.query.filter(AuditLog.id > first_log_id, AuditLog.action.like("demo_%")).delete(synchronize_session=False)
+            db.session.commit()
+
+
 def check_audit_log_cleanup(client):
     """Revisionsprotokoll bereinigen: Aufbewahrungsfrist speichern, alte
     operative Einträge werden gelöscht, geschützte Kategorien bleiben
@@ -2184,7 +2382,7 @@ def check_security_hardening(client):
     def as_user(user_id):
         c = app.test_client()
         with c.session_transaction() as sess:
-            sess["_user_id"] = str(user_id)
+            fake_login(sess, user_id)
             sess["_fresh"] = True
         return c
 
@@ -2361,7 +2559,7 @@ def run():
 
     with app.test_client() as client:
         with client.session_transaction() as sess:
-            sess["_user_id"] = str(admin.id)
+            fake_login(sess, admin.id)
             sess["_fresh"] = True
 
         check_get_routes(client)
@@ -2387,6 +2585,8 @@ def run():
         check_emergency_sheet(client)
         check_sheet_import(client)
         check_audit_log_cleanup(client)
+        check_export_without_credentials(client)
+        check_demo_transfer(client)  # zuletzt: meldet alte Sitzungen ab
 
     check_pwa()
 

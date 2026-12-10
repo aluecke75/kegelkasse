@@ -23,38 +23,19 @@ from extensions import app
 from auth import role_required
 from config import get_active_database_profile, get_database_path
 from models import db
-from services.settings import setting_value, set_setting_value, sanitized_app_settings_dict, is_secret_setting_key
+from services.settings import setting_value, set_setting_value, sanitized_app_settings_dict
+from services.db_sanitize import snapshot_without_credentials
 from services.audit import audit_log
 from services.schema_migrations import migrate_schema_extensions
 from routes.documents import DOCUMENT_DIR
 from developerkit.backup.service import backup_dir, create_database_backup
 
 DATABASE_PATH = get_database_path(get_active_database_profile())
-
-
-def sanitize_sqlite_settings_for_export(db_path):
-    """Entfernt Geheimnisse aus der kopierten SQLite-Datei, bevor sie gezippt wird.
-
-    Die laufende Produktivdatenbank bleibt unverändert. Nur die Export-Kopie
-    verliert SMTP-, WebDAV- und Cloud-Token. Nach einem Import müssen diese
-    Zugangsdaten neu eingetragen werden.
-    """
-    if not db_path or not Path(db_path).exists():
-        return
-
-    con = sqlite3.connect(str(db_path))
-    try:
-        table_names = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        for table in ("app_settings", "app_setting"):
-            if table not in table_names:
-                continue
-            rows = con.execute(f'SELECT key FROM "{table}"').fetchall()
-            for (key,) in rows:
-                if is_secret_setting_key(key):
-                    con.execute(f'UPDATE "{table}" SET value = ? WHERE key = ?', ("", key))
-        con.commit()
-    finally:
-        con.close()
+# Schlüssel der Import-Vorschau -> Tabelle in der Datenbank
+PREVIEW_TABLES = {
+    "user": "users", "member": "members", "bowling_event": "bowling_events",
+    "cashbook_entry": "cashbook_entries", "document": "documents", "audit_log": "audit_logs",
+}
 
 
 def club_import_dir():
@@ -116,15 +97,15 @@ def validate_club_export_zip(path):
                     if not quick or quick[0] != "ok":
                         result["errors"].append("SQLite quick_check ist fehlgeschlagen.")
                     table_names = [row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
-                    for table in ["user", "member", "bowling_event", "cashbook_entry", "document", "audit_log"]:
+                    for name, table in PREVIEW_TABLES.items():
                         if table in table_names:
                             try:
-                                result["counts"][table] = con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                                result["counts"][name] = con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
                             except Exception:
-                                result["counts"][table] = "?"
-                    if "app_setting" in table_names:
+                                result["counts"][name] = "?"
+                    if "app_settings" in table_names:
                         try:
-                            club = con.execute("SELECT value FROM app_setting WHERE key='club_name'").fetchone()
+                            club = con.execute("SELECT value FROM app_settings WHERE key='club_name'").fetchone()
                             if club and club[0]:
                                 result.setdefault("metadata", {})["club_name_from_db"] = club[0]
                         except Exception:
@@ -218,16 +199,19 @@ def create_club_export(include_documents=True):
     target = folder / filename
     temp_db = folder / f".{filename}.sqlite.tmp"
 
-    source = sqlite3.connect(str(DATABASE_PATH))
-    dest = sqlite3.connect(str(temp_db))
     try:
-        source.backup(dest)
+        snapshot_without_credentials(DATABASE_PATH, temp_db)
+        _write_club_export(target, temp_db, filename, now, club_name, include_documents)
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise
     finally:
-        dest.close()
-        source.close()
+        # Die Zwischenkopie darf nie liegen bleiben, schon gar nicht unbereinigt.
+        temp_db.unlink(missing_ok=True)
+    return target
 
-    sanitize_sqlite_settings_for_export(temp_db)
 
+def _write_club_export(target, temp_db, filename, now, club_name, include_documents):
     metadata = {
         "created_at": now.isoformat(timespec="seconds"),
         "app": "Kegelkasse",
@@ -237,7 +221,7 @@ def create_club_export(include_documents=True):
         "club_name": club_name,
         "include_documents": bool(include_documents),
         "secrets_exported": False,
-        "secrets_hint": "SMTP-, WebDAV- und Cloud-Zugangsdaten werden aus Sicherheitsgründen nicht exportiert und müssen nach Import/Restore neu eingetragen werden.",
+        "secrets_hint": "SMTP-, WebDAV- und Cloud-Zugangsdaten werden aus Sicherheitsgründen nicht exportiert und müssen nach Import/Restore neu eingetragen werden. Mail-Versand und Zusatz-Sicherungsziel sind im Export ausgeschaltet.",
         "hint": "Vollständiger Vereins-Export für Umzug, Archivierung oder späteren Import in der öffentlichen Version.",
     }
 
@@ -258,8 +242,11 @@ def create_club_export(include_documents=True):
             "- app_settings.json: Einstellungen zusätzlich lesbar als JSON, ohne geheime Zugangsdaten\n"
             "- export_info.json: Export-Metadaten und Format-Version\n"
             "- documents/: Dokumentenablage, sofern beim Export ausgewählt\n\n"
-            "Sicherheitshinweis: SMTP-, WebDAV- und Cloud-Passwörter/Tokens werden nicht exportiert.\n"
-            "Diese Zugangsdaten müssen nach Import oder Wiederherstellung neu eingetragen werden.\n\n"
+            "Sicherheitshinweis: SMTP-, WebDAV- und Cloud-Zugangsdaten, das Backup-Verschlüsselungspasswort\n"
+            "und offene Passwort-Reset-Links werden nicht exportiert. Mail-Versand und Zusatz-Sicherungsziel\n"
+            "sind im Export ausgeschaltet und müssen nach dem Import neu eingerichtet werden.\n"
+            "Enthalten sind die Benutzerkonten mit ihren Passwort-Prüfsummen und alle Vereinsdaten:\n"
+            "Die Datei bitte trotzdem vertraulich behandeln.\n\n"
             "Hinweis: Dieser Export ersetzt keine regelmäßige Datensicherung mit zweitem Speicherziel "
             "(siehe Administration → Datensicherung).\n",
         )
@@ -267,13 +254,6 @@ def create_club_export(include_documents=True):
             for doc_path in DOCUMENT_DIR.rglob("*"):
                 if doc_path.is_file():
                     zf.write(doc_path, arcname=f"documents/{doc_path.relative_to(DOCUMENT_DIR)}")
-
-    try:
-        temp_db.unlink()
-    except FileNotFoundError:
-        pass
-
-    return target
 
 
 def club_import_preview_from_settings():
