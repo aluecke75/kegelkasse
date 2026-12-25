@@ -51,7 +51,7 @@ def fake_login(sess, user_id):
 
 GET_ROUTES = [
     "/", "/account", "/admin", "/branding/logo",
-    "/documents", "/documents/download/1", "/documents/preview/1",
+    "/documents",
     "/verwaltung/backups/", "/import-export", "/members", "/members/new", "/members/1/edit",
     "/settings/rates", "/settings/event-rhythm", "/settings/rates/new",
     "/settings/penalty-types", "/settings/penalty-types/new", "/settings/penalty-types/1/edit",
@@ -68,6 +68,52 @@ def check_get_routes(client):
     for route in GET_ROUTES:
         r = client.get(route)
         check(f"GET {route}", r.status_code == 200, f"Status {r.status_code}")
+
+
+def check_document_download_preview(client):
+    """Download und Vorschau eines Dokuments mit eigener Testdatei (früher fest Dokument 1,
+    dessen Datei im Testcontainer fehlt). Fehlende Datei = Hinweis und Rückleitung.
+    HTML wird nie inline angezeigt. Alles wird danach wieder entfernt."""
+    from routes.documents import DOCUMENT_DIR
+    from models import Document
+
+    tag = "KKDocTest"
+    files = {"pdf": f"{tag}.pdf", "html": f"{tag}.html", "missing": f"{tag}_fehlt.pdf"}
+    DOCUMENT_DIR.mkdir(parents=True, exist_ok=True)
+    (DOCUMENT_DIR / files["pdf"]).write_bytes(b"%PDF-1.4\n% Selbsttest\n%%EOF\n")
+    (DOCUMENT_DIR / files["html"]).write_text("<script>alert(1)</script>", encoding="utf-8")
+    ids = {}
+    with app.app_context():
+        for key, filename in files.items():
+            doc = Document(title=f"{tag} {key}", category="Sonstiges", original_filename=filename,
+                           stored_filename=filename, mime_type="application/octet-stream", file_size=10,
+                           description="Automatischer Selbsttest - bitte ignorieren")
+            db.session.add(doc)
+            db.session.flush()
+            ids[key] = doc.id
+        db.session.commit()
+    try:
+        r = client.get(f"/documents/download/{ids['pdf']}")
+        check("Dokument herunterladen (Testdatei)", r.status_code == 200 and r.data.startswith(b"%PDF")
+              and "attachment" in r.headers.get("Content-Disposition", ""), f"Status {r.status_code}")
+        r = client.get(f"/documents/preview/{ids['pdf']}")
+        check("Dokument-Vorschau PDF (Testdatei)", r.status_code == 200 and r.data.startswith(b"%PDF")
+              and "attachment" not in r.headers.get("Content-Disposition", ""), f"Status {r.status_code}")
+        r = client.get(f"/documents/preview/{ids['html']}")
+        check("HTML-Dokument wird nicht inline angezeigt", r.status_code == 302, f"Status {r.status_code}")
+        r = client.get(f"/documents/download/{ids['missing']}")
+        check("Fehlende Datei: Rückleitung statt Fehler", r.status_code == 302, f"Status {r.status_code}")
+    finally:
+        with app.app_context():
+            AuditLog.query.filter(AuditLog.object_type == "document",
+                                  AuditLog.object_id.in_(list(ids.values()))).delete(synchronize_session=False)
+            Document.query.filter(Document.id.in_(list(ids.values()))).delete(synchronize_session=False)
+            db.session.commit()
+            left = Document.query.filter(Document.title.like(f"{tag}%")).count()
+        for filename in files.values():
+            (DOCUMENT_DIR / filename).unlink(missing_ok=True)
+        check("Selbsttest-Daten (Dokumente) aufgeräumt",
+              left == 0 and not any((DOCUMENT_DIR / f).exists() for f in files.values()), f"{left} Reste")
 
 
 def check_account_edit(client, admin_id, admin_username):
@@ -227,8 +273,8 @@ def check_event_lifecycle(client):
 
 
 def check_member_name_resolution():
-    """Läuft unabhängig von den Demo-Daten (check_csv_import_review bricht ab,
-    wenn "Max Mustermann" fehlt)."""
+    """Namenszuordnung nach Umbenennung, mit erfundenen, nicht gespeicherten
+    Mitgliedern (unabhängig von den Demo-Daten)."""
     # Umbenennung (Regression Dez. 2026): Kassenbuch-Einträge und Lernregeln mit
     # alter Schreibweise ("Kohler", "Mueller") müssen dem umbenannten Mitglied
     # ("Köhler", "Müller") weiter zugeordnet werden; Banken lassen Umlaut-Punkte weg.
@@ -253,6 +299,38 @@ def check_member_name_resolution():
           _score(_short, "barzahlung kasse")[0] == 0 and _score(_short, "gutschrift testbert bar")[0] == 3)
 
 
+def _cleanup_csv_import_selftest(marker, test_year, test_month):
+    """Entfernt alles, was check_csv_import_review anlegt (auch Reste eines
+    abgebrochenen Laufs). Betrifft nur Testdaten: Jahr 2099, Marker im Text,
+    erfundenes Testmitglied. Committet selbst."""
+    from models import (
+        Document, CashbookEntry, AccountTransaction, CsvImportRule,
+        Member, MonthlyContributionBatch, MonthlyContributionPayment,
+    )
+
+    test_docs = Document.query.filter(
+        Document.stored_filename.in_(("selftest_csv_import.csv", "selftest_csv_import_missing.pdf")),
+        Document.document_date == datetime(test_year, test_month, 1).date(),
+    ).all()
+    doc_ids = [d.id for d in test_docs]
+    if doc_ids:
+        CashbookEntry.query.filter(CashbookEntry.source_document_id.in_(doc_ids)).delete(synchronize_session=False)
+    AccountTransaction.query.filter_by(category="csv_import").filter(
+        AccountTransaction.booking_date >= datetime(test_year, 1, 1).date(),
+        AccountTransaction.booking_date <= datetime(test_year, 12, 31).date(),
+    ).delete(synchronize_session=False)
+    CsvImportRule.query.filter(CsvImportRule.learning_key.like(f"%{marker}%")).delete(synchronize_session=False)
+    for batch in MonthlyContributionBatch.query.filter_by(year=test_year, month=test_month).all():
+        MonthlyContributionPayment.query.filter_by(batch_id=batch.id).delete(synchronize_session=False)
+        db.session.delete(batch)
+    for test_doc in test_docs:
+        db.session.delete(test_doc)
+    for test_member in Member.query.filter_by(first_name="Selbsttestmax", last_name="Csvimportprobe").all():
+        MonthlyContributionPayment.query.filter_by(member_id=test_member.id).delete(synchronize_session=False)
+        db.session.delete(test_member)
+    db.session.commit()
+
+
 def check_csv_import_review(client):
     """CSV-Kontoauszug-Datenübernahme (Review-Assistent monthly_bank_closing_csv_import):
     Konfidenz-Vorschläge (gelernt/vermutet/kein Treffer), Lerneffekt beim
@@ -272,7 +350,7 @@ def check_csv_import_review(client):
     csv_text = "\n".join([
         "Datum;Buchungstext;Verwendungszweck;Betrag",
         f"01.01.{test_year};Überweisung;{marker} ohne Treffer;12,34",
-        f"02.01.{test_year};Lastschrift;{marker} Mitgliedsbeitrag Max Mustermann Re-Nr 000123;20,00",
+        f"02.01.{test_year};Lastschrift;{marker} Mitgliedsbeitrag Selbsttestmax Csvimportprobe Re-Nr 000123;20,00",
         f"03.01.{test_year};Dauerauftrag;{marker} Miete Kegelbahn Halle Re-Nr 000555;-45,00",
         f"04.01.{test_year};Buchung;{marker} ungueltige Zeile;abc",
         "05.01.2020;Überweisung;" + marker + " gesperrtes Jahr;10,00",
@@ -281,10 +359,15 @@ def check_csv_import_review(client):
     with app.app_context():
         from app import active_database_info
 
-        member = Member.query.filter_by(first_name="Max", last_name="Mustermann").first()
-        if not member:
-            check("Testmitglied für CSV-Import-Check gefunden", False, "Mitglied 'Max Mustermann' nicht in der Demo-Datenbank gefunden")
-            return
+        # Eigenes, erfundenes Testmitglied: der Test hängt nicht mehr an einem
+        # bestimmten Demo-Mitglied (früher "Max Mustermann" - fehlte es, fiel der
+        # ganze Import-Test still aus). Reste eines abgebrochenen Laufs zuerst weg.
+        _cleanup_csv_import_selftest(marker, test_year, test_month)
+        member = Member(first_name="Selbsttestmax", last_name="Csvimportprobe", active=True,
+                        note="Automatischer Selbsttest - bitte ignorieren")
+        db.session.add(member)
+        db.session.flush()
+        member_id = member.id
         member_display_name = member.display_name()
 
         documents_dir = Path(active_database_info()["documents_path"])
@@ -316,12 +399,16 @@ def check_csv_import_review(client):
             paid_date=datetime(test_year, test_month, 7).date(),
         ))
 
-        db.session.add(AnnualClosing(year=2020, closing_date=datetime(2021, 1, 15).date()))
+        # Gesperrtes Jahr für Zeile 5. Einen vorhandenen Abschluss 2020 (z. B. nach
+        # einer Datenübernahme in die Demo) nie anlegen oder beim Aufräumen löschen.
+        created_closing_2020 = AnnualClosing.query.filter_by(year=2020).first() is None
+        if created_closing_2020:
+            db.session.add(AnnualClosing(year=2020, closing_date=datetime(2021, 1, 15).date()))
         db.session.commit()
 
         from services.csv_import_matching import suggest_for_row, monthly_contribution_duplicate_hint
 
-        suggestion = suggest_for_row("Lastschrift", f"{marker} Mitgliedsbeitrag Max Mustermann Re-Nr 000123", 2000)
+        suggestion = suggest_for_row("Lastschrift", f"{marker} Mitgliedsbeitrag Selbsttestmax Csvimportprobe Re-Nr 000123", 2000)
         check(
             "Vermutet-Konfidenz erkennt Mitgliedsnamen im Verwendungszweck",
             suggestion["confidence"] == "guessed" and suggestion["category"] == "Mitgliedsbeitrag" and suggestion["person"] == member_display_name,
@@ -329,7 +416,7 @@ def check_csv_import_review(client):
         )
 
         hint = monthly_contribution_duplicate_hint(
-            datetime(test_year, test_month, 2).date(), 2000, "Lastschrift", f"{marker} Mitgliedsbeitrag Max Mustermann Re-Nr 000123"
+            datetime(test_year, test_month, 2).date(), 2000, "Lastschrift", f"{marker} Mitgliedsbeitrag Selbsttestmax Csvimportprobe Re-Nr 000123"
         )
         check("Dubletten-Hinweis erkennt bereits gebuchten Monatsbeitrag (gleicher Betrag/Zeitraum/Name)", hint is not None, str(hint))
 
@@ -658,26 +745,18 @@ def check_csv_import_review(client):
 
     # Aufräumen.
     with app.app_context():
-        CashbookEntry.query.filter_by(source_document_id=document_id).delete(synchronize_session=False)
-        AccountTransaction.query.filter_by(category="csv_import").filter(
-            AccountTransaction.booking_date.in_([
-                datetime(test_year, 1, 1).date(),
-                datetime(test_year, 1, 2).date(),
-                datetime(test_year, 1, 3).date(),
-            ])
-        ).delete(synchronize_session=False)
-        CsvImportRule.query.filter(CsvImportRule.learning_key.like(f"%{marker}%")).delete(synchronize_session=False)
-        MonthlyContributionPayment.query.filter_by(batch_id=batch.id).delete(synchronize_session=False)
-        MonthlyContributionBatch.query.filter_by(year=test_year, month=test_month).delete(synchronize_session=False)
-        AnnualClosing.query.filter_by(year=2020).delete(synchronize_session=False)
-        Document.query.filter_by(id=document_id).delete(synchronize_session=False)
+        _cleanup_csv_import_selftest(marker, test_year, test_month)
+        if created_closing_2020:
+            AnnualClosing.query.filter_by(year=2020).delete(synchronize_session=False)
         db.session.commit()
         if target.exists():
             target.unlink()
         check(
             "Selbsttest-Daten (CSV-Import) aufgeräumt",
             CashbookEntry.query.filter_by(source_document_id=document_id).count() == 0
-            and Document.query.filter_by(id=document_id).count() == 0,
+            and Document.query.filter_by(id=document_id).count() == 0
+            and db.session.get(Member, member_id) is None
+            and MonthlyContributionBatch.query.filter_by(year=test_year, month=test_month).count() == 0,
         )
 
 
@@ -2536,13 +2615,15 @@ def check_booking_consistency(client):
     check("Selbsttest-Daten (Zusammenspiel Monatsabschluss/Monatsbeiträge) aufgeräumt", True)
 
 
-def check_security_hardening(client):
+def check_security_hardening(admin_id):
     """Sicherheitsfixes aus der Fehlerprüfung (T1, T7, T9, T10):
     - T7: Mitgliederliste ist für die Rolle "Mitglied" gesperrt (403);
     - T9: Ein deaktiviertes Konto ist mit bestehender Sitzung sofort abgemeldet;
     - T10: Ein Kassierer kann das Login eines Admins weder ändern noch das Admin-Mitglied
       löschen; ein normales Mitglied kann er weiter pflegen;
     - T1: Der Reset-Link in der Mail nutzt PUBLIC_BASE_URL, nicht den Host-Header.
+    Läuft bewusst außerhalb von "with app.test_client()": der äußere Client behält sonst seine
+    Admin-Anmeldung im Flask-Kontext, und alle Anfragen oben liefen faktisch als Admin.
     Alle Testdaten werden am Ende wieder entfernt."""
     import sys
     from werkzeug.security import generate_password_hash
@@ -2649,10 +2730,8 @@ def check_security_hardening(client):
               f"Status {forgot.status_code}, Mails {len(sent)}, Text {body[:120]!r}")
         check("T1: gefälschter Host-Header taucht im Link nicht auf", "evil.example" not in body)
 
-        # Erst jetzt als Admin (der äußere Client behält sonst seine Anmeldung im
-        # Flask-Kontext und würde die Anfragen oben als "angemeldet" behandeln).
         # Admin selbst darf weiterhin (Positivfall)
-        client.post(f"/members/{created['m_normal']}/delete", follow_redirects=True)
+        as_user(admin_id).post(f"/members/{created['m_normal']}/delete", follow_redirects=True)
         with app.app_context():
             gone = db.session.get(Member, created["m_normal"]) is None
         check("T10: Admin kann ein Mitglied weiter löschen", gone)
@@ -2759,6 +2838,7 @@ def run():
             sess["_fresh"] = True
 
         check_get_routes(client)
+        check_document_download_preview(client)
         check_account_edit(client, admin.id, admin.username)
         check_password_forgot(client, admin.id, admin.username)
         check_admin_setting_toggle(client)
@@ -2769,7 +2849,6 @@ def run():
         check_member_name_resolution()
         check_import_monthly_contributions(client)
         check_booking_consistency(client)
-        check_security_hardening(client)
         check_penalty_payment_void(client)
         check_ranking_ties(client)
         check_excused_participant_penalty_excluded(client)
@@ -2786,6 +2865,7 @@ def run():
         check_demo_transfer(client)  # zuletzt: meldet alte Sitzungen ab
 
     check_pwa()
+    check_security_hardening(admin.id)
     check_block1_hardening(admin.id)
 
     failed = [r for r in results if not r[1]]

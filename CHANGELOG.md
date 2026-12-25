@@ -1,5 +1,17 @@
 # Changelog
 
+## Unveröffentlicht
+
+- **Tests, Kontoauszug-Import:** Der Import-Test legt sein eigenes erfundenes Testmitglied an und
+  hängt nicht mehr an einem bestimmten Demo-Mitglied. Fehlte es, fielen bisher alle Import-Prüfungen
+  still aus. Ein vorhandener Jahresabschluss 2020 bleibt beim Aufräumen erhalten, Reste eines
+  abgebrochenen Laufs werden vorher entfernt.
+- **Tests, Sicherheit und Dokumente:** Die Sicherheitsprüfungen (Rechte von Mitglied und Kassierer,
+  gesperrte Konten, Reset-Link) liefen versehentlich mit Admin-Anmeldung und schlugen deshalb fehl.
+  Sie laufen jetzt mit den richtigen Rollen. Download und Vorschau werden mit einer eigenen Testdatei
+  geprüft (dazu: HTML nie inline, fehlende Datei ergibt einen Hinweis). Die Testsuite läuft ohne
+  bekannte Fehler durch.
+
 ## v0.99.43
 
 - **Demo abgesichert:** Beim Kopieren der echten Daten in die Demo sind Dokumente jetzt standardmäßig
