@@ -1395,6 +1395,142 @@ def check_annual_closing_cutoff(client):
     check("Selbsttest-Daten (Jahresabschluss-Stichtag) aufgeräumt", rest == 0, f"{rest} Reste")
 
 
+def check_web_security(admin_id):
+    """Sicherheits-Grundpaket (Prüfbericht 2026-12-21, Schritt 3): Formulare nur von der eigenen
+    Seite, Abmelden per POST, Sicherheits-Kopfzeilen, Cookie-Einstellungen, Größenlimit,
+    Geheimschlüssel ohne Platzhalter, Mail-Anmeldung nur mit TLS. Läuft außerhalb des
+    festhaltenden Test-Clients. Ändert keine Daten außer der Abmeldung des Test-Clients."""
+    import tempfile
+    from services import web_security
+    from services.mail import send_system_mail
+    import services.mail as mail_module
+
+    def admin_client():
+        c = app.test_client()
+        with c.session_transaction() as sess:
+            fake_login(sess, admin_id)
+            sess["_fresh"] = True
+        return c
+
+    c = admin_client()
+    # Harmlose ändernde Anfrage: Logout. Fremde Herkunft muss abgelehnt werden und darf nicht abmelden.
+    r = c.post("/logout", headers={"Origin": "https://boese.example"})
+    check("CSRF: Formular von fremder Seite (Origin) wird abgelehnt", r.status_code == 403, f"Status {r.status_code}")
+    check("CSRF: abgelehnte Anfrage meldet nicht ab", c.get("/").status_code == 200)
+    r = c.post("/logout", headers={"Referer": "https://boese.example/seite"})
+    check("CSRF: fremde Herkunft nur per Referer wird abgelehnt", r.status_code == 403, f"Status {r.status_code}")
+    r = c.post("/logout", headers={"Origin": "null"})
+    check("CSRF: Origin „null“ wird abgelehnt", r.status_code == 403, f"Status {r.status_code}")
+    r = c.post("/logout", headers={"Origin": "http://localhost.boese.example"})
+    check("CSRF: ähnlich klingender fremder Host wird abgelehnt", r.status_code == 403, f"Status {r.status_code}")
+
+    # Eigene Seite: erlaubt (Origin mit und ohne Standard-Port, Referer, keine Kopfzeile)
+    for label, headers in (("Origin eigene Seite", {"Origin": "http://localhost"}),
+                           ("Origin mit Port 80", {"Origin": "http://localhost:80"}),
+                           ("Referer eigene Seite", {"Referer": "http://localhost/events"}),
+                           ("ohne Origin/Referer (kein Browser)", {})):
+        c = admin_client()
+        r = c.post("/logout", headers=headers)
+        check(f"CSRF: {label} ist erlaubt", r.status_code == 302 and "/login" in r.headers.get("Location", ""),
+              f"Status {r.status_code}")
+
+    old_base = os.environ.get("PUBLIC_BASE_URL")
+    os.environ["PUBLIC_BASE_URL"] = "https://kasse.example.test"
+    try:
+        c = admin_client()
+        r = c.post("/logout", headers={"Origin": "https://kasse.example.test"})
+        check("CSRF: öffentliche Adresse (PUBLIC_BASE_URL) ist erlaubt, auch wenn der Proxy den Host umschreibt",
+              r.status_code == 302, f"Status {r.status_code}")
+    finally:
+        if old_base is None:
+            os.environ.pop("PUBLIC_BASE_URL", None)
+        else:
+            os.environ["PUBLIC_BASE_URL"] = old_base
+
+    # Abmelden per GET meldet nicht mehr ab, zeigt nur eine Abfrage
+    c = admin_client()
+    r = c.get("/logout")
+    body = r.get_data(as_text=True)
+    check("Abmelden per GET zeigt Abfrage statt abzumelden",
+          r.status_code == 200 and 'action="/logout"' in body and c.get("/").status_code == 200, f"Status {r.status_code}")
+    html = c.get("/").get_data(as_text=True)
+    check("Navigation: Abmelden ist ein Formular mit POST",
+          'class="logout-form"' in html and '<a href="/logout"' not in html)
+
+    # Sicherheits-Kopfzeilen
+    r = c.get("/")
+    check("Kopfzeilen: nosniff, Rahmen nur eigene Seite, Referrer-Policy",
+          r.headers.get("X-Content-Type-Options") == "nosniff"
+          and r.headers.get("X-Frame-Options") == "SAMEORIGIN"
+          and "frame-ancestors 'self'" in r.headers.get("Content-Security-Policy", "")
+          and r.headers.get("Referrer-Policy") == "same-origin", dict(r.headers))
+    check("Kopfzeilen: angemeldete Seiten werden nicht zwischengespeichert", r.headers.get("Cache-Control") == "no-store",
+          r.headers.get("Cache-Control"))
+    anon = app.test_client()
+    r = anon.get("/login")
+    check("Kopfzeilen: Anmeldeseite hat nosniff, aber kein no-store-Zwang",
+          r.headers.get("X-Content-Type-Options") == "nosniff" and r.headers.get("Cache-Control") != "no-store")
+
+    # Cookies
+    check("Cookie: SameSite=Lax und HttpOnly",
+          app.config.get("SESSION_COOKIE_SAMESITE") == "Lax" and app.config.get("SESSION_COOKIE_HTTPONLY") is True)
+    r = anon.post("/login", data={"username": "kein_solcher_benutzer_xyz", "password": "x"})
+    cookie_header = "; ".join(r.headers.getlist("Set-Cookie"))
+    check("Cookie: Set-Cookie trägt SameSite=Lax", (not cookie_header) or "SameSite=Lax" in cookie_header, cookie_header)
+    from config import is_demo_instance
+    expected_name = "kegelkasse_demo_session" if is_demo_instance() else "session"
+    check("Cookie: eigener Name in der Demo (sonst überschreiben sich die Anmeldungen)",
+          app.config.get("SESSION_COOKIE_NAME") == expected_name, app.config.get("SESSION_COOKIE_NAME"))
+
+    # Größenlimit
+    check("Upload-Limit gesetzt (Standard 200 MB)", app.config.get("MAX_CONTENT_LENGTH") == 200 * 1024 * 1024,
+          app.config.get("MAX_CONTENT_LENGTH"))
+    old_limit = app.config.get("MAX_CONTENT_LENGTH")
+    app.config["MAX_CONTENT_LENGTH"] = 1024
+    try:
+        r = admin_client().post("/account", data={"x": "y" * 5000})
+        check("Zu große Anfrage ergibt 413 mit deutscher Meldung",
+              r.status_code == 413 and "zu groß" in r.get_data(as_text=True), f"Status {r.status_code}")
+    finally:
+        app.config["MAX_CONTENT_LENGTH"] = old_limit
+
+    # Geheimschlüssel
+    check("SECRET_KEY: Platzhalter werden erkannt",
+          all(web_security.is_placeholder_secret(v) for v in ("", "dev-secret-change-me", "change-me", "change-me-demo", "kurz"))
+          and not web_security.is_placeholder_secret("a" * 64))
+    check("SECRET_KEY: laufende App nutzt keinen Platzhalter", not web_security.is_placeholder_secret(app.config["SECRET_KEY"]))
+    old_secret = os.environ.get("SECRET_KEY")
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ["SECRET_KEY"] = "change-me"
+        try:
+            first = web_security.resolve_secret_key(tmp)
+            second = web_security.resolve_secret_key(tmp)
+            key_file = os.path.join(tmp, web_security.SECRET_KEY_FILENAME)
+            check("SECRET_KEY: Platzhalter ergibt eigenen, dauerhaft gespeicherten Schlüssel",
+                  first == second and len(first) == 64 and (os.stat(key_file).st_mode & 0o777) == 0o600)
+            os.environ["SECRET_KEY"] = "x" * 40
+            check("SECRET_KEY: echter Schlüssel aus der Umgebung hat Vorrang", web_security.resolve_secret_key(tmp) == "x" * 40)
+        finally:
+            if old_secret is None:
+                os.environ.pop("SECRET_KEY", None)
+            else:
+                os.environ["SECRET_KEY"] = old_secret
+
+    # Mail: Anmeldung nie ohne TLS (ohne echte Verbindung geprüft)
+    if not is_demo_instance():
+        original_settings = mail_module.mail_settings
+        mail_module.mail_settings = lambda: {"enabled": True, "host": "mail.example.invalid", "port": 25,
+                                             "username": "u", "password": "p", "from_email": "a@example.invalid",
+                                             "from_name": "", "use_tls": False}
+        try:
+            sent, message = send_system_mail("b@example.invalid", "Test", "Test")
+        finally:
+            mail_module.mail_settings = original_settings
+        check("Mail: Anmeldung ohne TLS wird verweigert", sent is False and "TLS" in message, message)
+    else:
+        check("Mail: Anmeldung ohne TLS wird verweigert (in der Demo ist Mail ganz gesperrt, übersprungen)", True)
+
+
 def check_block1_hardening(admin_id):
     """Sicherungspaket 2026-12 (Demo und Jahressperre):
     - Die Demo versendet nie E-Mail.
@@ -2867,6 +3003,7 @@ def run():
     check_pwa()
     check_security_hardening(admin.id)
     check_block1_hardening(admin.id)
+    check_web_security(admin.id)
 
     failed = [r for r in results if not r[1]]
     print()

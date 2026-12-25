@@ -1247,11 +1247,17 @@ def password_reset(token):
     return render_template("password_reset.html", reset=reset, password_policy_text=policy_text)
 
 
-@app.route("/logout")
-@login_required
+@app.route("/logout", methods=["GET", "POST"])
 def logout():
-    logout_user()
-    return redirect(url_for("login"))
+    # Abmelden nur per Formular (POST): Ein Link oder Bild auf einer fremden Seite kann so niemanden
+    # mehr abmelden. Ein Aufruf per Adresse (z. B. altes Lesezeichen) zeigt eine Abfrage mit Knopf.
+    if request.method == "POST":
+        if current_user.is_authenticated:
+            logout_user()
+        return redirect(url_for("login"))
+    if not current_user.is_authenticated:
+        return redirect(url_for("login"))
+    return render_template("logout_confirm.html")
 
 
 @app.route("/account", methods=["GET", "POST"])

@@ -1,7 +1,25 @@
 # Changelog
 
-## Unveröffentlicht
+## v0.99.44
 
+- **Sicherheit, Formulare:** Ändernde Anfragen werden nur noch angenommen, wenn sie von der Kegelkasse
+  selbst kommen (Prüfung der Herkunft per Origin/Referer). Ein Formular auf einer fremden Seite kann
+  so nichts mehr auslösen. Erlaubt sind die eigene Adresse, `PUBLIC_BASE_URL` und Zugriffe ohne
+  Browser (z. B. die Demo-Übertragung mit Schlüssel).
+- **Sicherheit, Abmelden:** Abmelden geht nur noch über den Knopf (POST). Wer `/logout` als Adresse
+  aufruft, sieht eine Abfrage. Der Knopf bleibt auch für Kassenprüfer sichtbar.
+- **Sicherheit, Cookies und Kopfzeilen:** Das Sitzungs-Cookie ist `SameSite=Lax` und `HttpOnly`. Die
+  Demo hat einen eigenen Cookie-Namen, Anmeldungen in Demo und Produktion überschreiben sich nicht
+  mehr (Demo-Benutzer müssen sich einmal neu anmelden). Jede Antwort trägt `nosniff`, Schutz gegen
+  Einbetten in fremde Seiten und `Referrer-Policy`. Seiten angemeldeter Benutzer werden nicht
+  zwischengespeichert (die Zurück-Taste nach dem Abmelden zeigt keine Finanzdaten mehr).
+- **Sicherheit, Uploads:** Anfragen sind auf 200 MB begrenzt (`KEGELKASSE_MAX_UPLOAD_MB`), mit
+  deutscher Meldung bei Überschreitung.
+- **Sicherheit, Mail:** Das Zertifikat des Mailservers wird geprüft. Port 465 (SMTPS) wird
+  unterstützt. Mit Benutzername und Passwort wird nur noch über TLS gesendet.
+- **Sicherheit, Schlüssel:** Fehlt `SECRET_KEY` oder steht dort ein Platzhalter, erzeugt die Kasse
+  einen eigenen Schlüssel und speichert ihn im Datenbankordner. Die Demo fällt ohne `SECRET_KEY_DEMO`
+  nicht mehr auf den Produktiv-Schlüssel zurück.
 - **Tests, Kontoauszug-Import:** Der Import-Test legt sein eigenes erfundenes Testmitglied an und
   hängt nicht mehr an einem bestimmten Demo-Mitglied. Fehlte es, fielen bisher alle Import-Prüfungen
   still aus. Ein vorhandener Jahresabschluss 2020 bleibt beim Aufräumen erhalten, Reste eines

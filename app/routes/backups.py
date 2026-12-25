@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 
 from flask import request, flash, redirect, url_for, render_template, send_file, after_this_request
-from flask_login import login_required
+from flask_login import login_required, logout_user
 from werkzeug.utils import secure_filename
 
 from extensions import app
@@ -326,7 +326,8 @@ def import_export_page():
                             f"{restore_before.name}. Bitte neu anmelden.",
                             "success",
                         )
-                        return redirect(url_for("logout"))
+                        logout_user()
+                        return redirect(url_for("login"))
 
             elif action == "cancel_club_import":
                 pending_name = secure_filename(setting_value("club_import_pending_file", "") or "")

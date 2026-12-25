@@ -25,7 +25,56 @@ login_manager.login_view = "login"
 login_manager.login_message = "Bitte zuerst anmelden."
 login_manager.init_app(app)
 
-APP_VERSION = "0.99.43"
+
+# Sicherheits-Grundpaket (siehe services/web_security.py): Formulare nur von der eigenen Seite,
+# Sicherheits-Kopfzeilen und "no-store" für angemeldete Seiten.
+@app.before_request
+def _reject_cross_site_requests():
+    from flask import request
+    from services.web_security import cross_site_request_reason
+
+    reason = cross_site_request_reason()
+    if reason is None:
+        return None
+    app.logger.warning("Anfrage abgelehnt (Schutz vor fremden Formularen): %s %s - %s",
+                       request.method, request.path, reason)
+    return (
+        "<!DOCTYPE html><html lang=\"de\"><meta charset=\"utf-8\"><title>Abgelehnt</title>"
+        "<body style=\"font-family:sans-serif;padding:2rem\"><h1>Anfrage abgelehnt</h1>"
+        "<p>Das Formular kam nicht von der Kegelkasse selbst. Bitte die Seite neu laden und es "
+        "erneut versuchen.</p><p><a href=\"/\">Zur Startseite</a></p></body></html>",
+        403,
+        {"Content-Type": "text/html; charset=utf-8"},
+    )
+
+
+@app.errorhandler(413)
+def _request_too_large(_error):
+    from services.web_security import max_content_length
+
+    limit_mb = max_content_length() // (1024 * 1024)
+    return (
+        "<!DOCTYPE html><html lang=\"de\"><meta charset=\"utf-8\"><title>Zu groß</title>"
+        "<body style=\"font-family:sans-serif;padding:2rem\"><h1>Datei oder Formular zu groß</h1>"
+        f"<p>Erlaubt sind höchstens {limit_mb} MB je Upload. Bitte eine kleinere Datei wählen.</p>"
+        "<p><a href=\"javascript:history.back()\">Zurück</a></p></body></html>",
+        413,
+        {"Content-Type": "text/html; charset=utf-8"},
+    )
+
+
+@app.after_request
+def _security_headers(response):
+    from flask_login import current_user
+    from services.web_security import apply_security_headers
+
+    try:
+        authenticated = bool(current_user and current_user.is_authenticated)
+    except Exception:
+        authenticated = False
+    return apply_security_headers(response, authenticated)
+
+APP_VERSION = "0.99.44"
 
 RATE_TYPES = {
     "monthly_fee": "Monatsbeitrag",

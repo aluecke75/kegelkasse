@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+
+{% block content %}
+
+<div class="page-header">
+    <div class="page-icon">🚪</div>
+    <div>
+        <h1>Abmelden</h1>
+        <p>Möchtest du dich von der Kegelkasse abmelden?</p>
+    </div>
+</div>
+
+<form method="post" action="{{ url_for('logout') }}" data-keep-for-auditor="1">
+    <button type="submit">Jetzt abmelden</button>
+    <a href="{{ url_for('dashboard') }}" style="margin-left:12px;">Abbrechen</a>
+</form>
+
+{% endblock %}

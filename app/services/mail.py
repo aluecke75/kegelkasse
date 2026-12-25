@@ -1,5 +1,6 @@
 """SMTP-Mailversand für System-E-Mails (z. B. Passwort-Reset)."""
 import smtplib
+import ssl
 from email.message import EmailMessage
 
 from config import is_demo_instance
@@ -47,13 +48,28 @@ def send_system_mail(to_email, subject, body):
     msg["To"] = to_email
     msg.set_content(body)
 
+    # Zugangsdaten nie unverschlüsselt senden. Mit TLS wird das Zertifikat des Mailservers geprüft
+    # (Python prüft es bei starttls() ohne Kontext nicht).
+    if settings["username"] and not settings["use_tls"]:
+        return False, (
+            "E-Mail nicht versendet: Mit Benutzername und Passwort nur mit TLS. Bitte in den "
+            "Mail-Einstellungen TLS einschalten."
+        )
+    context = ssl.create_default_context()
     try:
-        with smtplib.SMTP(settings["host"], settings["port"], timeout=15) as smtp:
-            if settings["use_tls"]:
-                smtp.starttls()
+        if settings["use_tls"] and settings["port"] == 465:
+            # Port 465: verschlüsselt von Anfang an (SMTPS), kein STARTTLS.
+            smtp_connection = smtplib.SMTP_SSL(settings["host"], settings["port"], timeout=15, context=context)
+        else:
+            smtp_connection = smtplib.SMTP(settings["host"], settings["port"], timeout=15)
+        with smtp_connection as smtp:
+            if settings["use_tls"] and settings["port"] != 465:
+                smtp.starttls(context=context)
             if settings["username"]:
                 smtp.login(settings["username"], settings["password"])
             smtp.send_message(msg)
         return True, "E-Mail wurde versendet."
+    except ssl.SSLCertVerificationError as exc:
+        return False, f"E-Mail nicht versendet: Das Zertifikat des Mailservers ist ungültig ({exc.verify_message})."
     except Exception as exc:
         return False, f"E-Mail konnte nicht versendet werden: {exc}"

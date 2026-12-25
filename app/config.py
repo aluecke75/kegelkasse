@@ -81,7 +81,23 @@ def is_demo_instance():
 
 
 class Config:
-    SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-change-me")
+    # Fehlt SECRET_KEY oder ist es ein Platzhalter: eigener, dauerhaft gespeicherter Zufallsschlüssel
+    # im Datenbankordner (siehe services/web_security.py), nie ein bekannter Standardschlüssel.
+    from services.web_security import resolve_secret_key as _resolve_secret_key, max_content_length as _max_len
+    SECRET_KEY = _resolve_secret_key(DATABASE_DIR)
+
+    # Sitzungs-Cookie: nicht per Skript lesbar, nicht bei Anfragen von fremden Seiten mitgeschickt.
+    # Die Demo hat einen eigenen Cookie-Namen, sonst überschreiben sich Demo- und Produktiv-Anmeldung
+    # auf demselben Hostnamen (Cookies sind nicht nach Port getrennt).
+    SESSION_COOKIE_HTTPONLY = True
+    SESSION_COOKIE_SAMESITE = "Lax"
+    SESSION_COOKIE_NAME = "kegelkasse_demo_session" if is_demo_instance() else "session"
+    REMEMBER_COOKIE_HTTPONLY = True
+    REMEMBER_COOKIE_SAMESITE = "Lax"
+
+    # Größte erlaubte Anfrage (Uploads), per KEGELKASSE_MAX_UPLOAD_MB änderbar.
+    MAX_CONTENT_LENGTH = _max_len()
+    del _resolve_secret_key, _max_len
 
     # Standardmäßig aus, damit ein Zugriff per reinem HTTP (z.B. direkt per
     # http://<nas-ip>:8091 im lokalen Netz, ohne Reverse-Proxy) nicht
@@ -89,6 +105,7 @@ class Config:
     # wenn WIRKLICH jeder Zugriff (auch im LAN) über HTTPS läuft - sonst
     # weigert sich der Browser, das Session-Cookie über HTTP zu senden.
     SESSION_COOKIE_SECURE = os.getenv("SESSION_COOKIE_SECURE", "false").strip().lower() in ("1", "true", "yes", "on")
+    REMEMBER_COOKIE_SECURE = SESSION_COOKIE_SECURE
 
     SQLALCHEMY_DATABASE_URI = f"sqlite:///{get_database_path()}"
     SQLALCHEMY_TRACK_MODIFICATIONS = False

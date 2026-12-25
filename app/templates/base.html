@@ -76,6 +76,9 @@
         nav { display:flex; gap:0.45rem; align-items:center; flex-wrap:wrap; margin-top:10px; }
         nav a, .nav-dropbtn { color: white; text-decoration: none; border-radius:999px; padding:7px 10px; display:inline-block; }
         nav a:hover, .nav-dropbtn:hover { background: rgba(255,255,255,0.12); }
+        .logout-form { display:inline; margin:0; }
+        .nav-logout-btn { color:white; background:none; border:0; font:inherit; font-weight:inherit; cursor:pointer; border-radius:999px; padding:7px 10px; margin:0; width:auto; box-shadow:none; }
+        .nav-logout-btn:hover { background: rgba(255,255,255,0.12); }
         .nav-dropdown { display:inline-block; position:relative; }
         .nav-dropbtn { cursor:pointer; }
         .nav-badge { display:inline-flex; align-items:center; justify-content:center; min-width:18px; height:18px; padding:0 5px; margin-left:4px; border-radius:999px; background:#f59e0b; color:#1a1200; font-size:0.72rem; font-weight:900; vertical-align:middle; }
@@ -343,7 +346,9 @@ border-left:6px solid #22c55e;
             {% endif %}
 
             <a href="{{ url_for('account') }}">Mein Konto</a>
-            <a href="{{ url_for('logout') }}">Abmelden</a>
+            <form method="post" action="{{ url_for('logout') }}" class="logout-form" data-keep-for-auditor="1">
+                <button type="submit" class="nav-logout-btn">Abmelden</button>
+            </form>
         </nav>
         {% endif %}
 </header>
@@ -462,7 +467,8 @@ border-left:6px solid #22c55e;
 (function () {
     function isSafeReadOnlyForm(form) {
         var method = (form.getAttribute('method') || 'get').toLowerCase();
-        return method !== 'post';
+        // Abmelden ist kein Eingabeformular und muss auch im Lesemodus bleiben.
+        return method !== 'post' || form.getAttribute('data-keep-for-auditor') === '1';
     }
     document.addEventListener('DOMContentLoaded', function () {
         var hiddenCount = 0;

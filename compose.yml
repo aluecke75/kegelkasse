@@ -34,6 +34,7 @@ services:
       ADMIN_USERNAME: ${ADMIN_USERNAME}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD}
       SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
+      KEGELKASSE_MAX_UPLOAD_MB: ${KEGELKASSE_MAX_UPLOAD_MB:-200}
 
     volumes:
 
@@ -83,14 +84,16 @@ services:
       PUID: ${PUID}
       PGID: ${PGID}
       # Eigener Schlüssel für die Demo: sonst wäre ein Demo-Sitzungscookie auch in der
-      # Produktion gültig. Ohne SECRET_KEY_DEMO wird der Produktiv-Schlüssel genutzt (nicht empfohlen).
-      SECRET_KEY: ${SECRET_KEY_DEMO:-${SECRET_KEY}}
+      # Produktion gültig. Ohne SECRET_KEY_DEMO erzeugt die Demo selbst einen eigenen Schlüssel
+      # (gespeichert in ihrem Datenbankordner), nie den Produktiv-Schlüssel.
+      SECRET_KEY: ${SECRET_KEY_DEMO:-}
       # Eigene Adresse der Demo (PUBLIC_BASE_URL_DEMO); ohne sie wie die Produktion. Die Demo
       # versendet ohnehin keine Mail, die Adresse wird nur für Links gebraucht.
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL_DEMO:-${PUBLIC_BASE_URL:-}}
       ADMIN_USERNAME: ${ADMIN_USERNAME}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD}
       SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
+      KEGELKASSE_MAX_UPLOAD_MB: ${KEGELKASSE_MAX_UPLOAD_MB:-200}
       # Kennzeichnet diesen Container als Demo: nur er darf unter "Administration -> Demo-Daten"
       # Daten der echten Kasse empfangen (und dabei überschrieben werden). Nie beim Dienst oben setzen.
       KEGELKASSE_DEMO_INSTANCE: "1"
