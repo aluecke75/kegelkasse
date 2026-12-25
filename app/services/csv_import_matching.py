@@ -24,15 +24,88 @@ _DIGIT_RUN_RE = re.compile(r"\d+")
 _WHITESPACE_RE = re.compile(r"\s+")
 
 _UMLAUT_TRANSLATION = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "Ä": "ae", "Ö": "oe", "Ü": "ue"})
+_UMLAUT_PLAIN_TRANSLATION = str.maketrans({"ä": "a", "ö": "o", "ü": "u", "Ä": "a", "Ö": "o", "Ü": "u"})
+
+
+def _fold(text, translation):
+    # NFC zuerst: ein zerlegtes "ö" (o + Trema, kommt aus manchen Browsern und
+    # PDF-Texten) würde sonst an der Umlaut-Tabelle vorbeilaufen und still zu "o".
+    text = unicodedata.normalize("NFC", text or "").translate(translation).casefold()
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
 
 
 def _norm(text):
     """Vereinheitlicht Text für den Namensvergleich: Kleinschreibung, Umlaute
     als ae/oe/ue, ß als ss, Akzente entfernt. Banken schreiben Namen je nach
     Export unterschiedlich ("Lücke", "Luecke", "LUECKE", "Meßner", "Renè")."""
-    text = (text or "").translate(_UMLAUT_TRANSLATION).casefold()
-    decomposed = unicodedata.normalize("NFKD", text)
-    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return _fold(text, _UMLAUT_TRANSLATION)
+
+
+def _norm_plain(text):
+    """Wie _norm, aber Umlaute ohne "e" (ö -> o). Manche Banken lassen die
+    Punkte einfach weg ("KOHLER" für Köhler, "MULLER" für Müller)."""
+    return _fold(text, _UMLAUT_PLAIN_TRANSLATION)
+
+
+def _name_variants(text):
+    """Beide Schreibweisen eines Textes (ö -> oe und ö -> o)."""
+    return {_norm(text), _norm_plain(text)}
+
+
+def _haystacks(text):
+    """Durchsuchbare Fassungen eines Buchungstextes (beide Umlaut-Schreibweisen)."""
+    return tuple(_name_variants(text))
+
+
+_PERSON_QUOTES_RE = re.compile(r"[„“”\"'‚‘’]")
+_PERSON_HYPHEN_RE = re.compile(r"\s*-\s*")
+
+
+def _person_keys(text):
+    """Vergleichsschlüssel für einen ganzen Personennamen: Groß/klein,
+    Umlaute (beide Schreibweisen), Akzente, Anführungszeichen, Leerzeichen
+    und Leerzeichen um Bindestriche spielen keine Rolle."""
+    text = _PERSON_QUOTES_RE.sub(" ", text or "")
+    text = _PERSON_HYPHEN_RE.sub("-", text)
+    text = _WHITESPACE_RE.sub(" ", text).strip()
+    if not text:
+        return set()
+    return _name_variants(text)
+
+
+def member_name_keys(member):
+    """Alle Vergleichsschlüssel, unter denen ein Mitglied im Feld "Person"
+    stehen kann: Anzeigename (mit Spitzname) und Vor- + Nachname ohne Spitzname."""
+    keys = set()
+    plain_name = f"{member.first_name or ''} {member.last_name or ''}"
+    for name in (member.display_name(), plain_name):
+        keys |= _person_keys(name)
+    return keys
+
+
+def resolve_member_by_person(person_text, members=None):
+    """Findet zum Text im Feld "Person" (Kassenbuch, Lernregel) das Mitglied.
+
+    Zuerst exakt über den Anzeigenamen, sonst über member_name_keys - so werden
+    Einträge auch nach einer Umbenennung ("Mueller" -> "Müller", "Kohler" ->
+    "Köhler") oder einem neuen Spitznamen noch erkannt. Nur ganze Namen zählen,
+    keine Teiltreffer. Passt der Text auf mehr als ein Mitglied, gibt es keinen
+    Treffer (None) - dann muss der Kassierer von Hand zuordnen.
+
+    members: zu durchsuchende Mitglieder, Standard: alle aktiven.
+    """
+    text = (person_text or "").strip()
+    if not text:
+        return None
+    if members is None:
+        members = Member.query.filter_by(active=True).all()
+    exact = [m for m in members if m.display_name() == text]
+    if exact:
+        return exact[0] if len(exact) == 1 else None
+    keys = _person_keys(text)
+    hits = [m for m in members if keys & member_name_keys(m)]
+    return hits[0] if len(hits) == 1 else None
 
 
 def normalize_learning_key(text, purpose, recipient=""):
@@ -69,7 +142,7 @@ def _matching_active_members(haystack_lower):
 
 def _ranked_active_members(haystack_lower):
     """Wie _matching_active_members, liefert aber (Mitglied, Länge, Trefferstärke)."""
-    haystack_lower = _norm(haystack_lower)
+    haystack_lower = _haystacks(haystack_lower)
     scored = []
     seen_ids = set()
     for member in Member.query.filter_by(active=True).all():
@@ -147,11 +220,27 @@ def _member_name_score(member, haystack_lower):
     def usable(part):
         return bool(part) and len(part) >= MIN_NAME_MATCH_LENGTH
 
-    # haystack_lower muss bereits mit _norm() normalisiert sein.
+    # haystack_lower: Ergebnis von _haystacks() (beide Umlaut-Schreibweisen);
+    # ein einzelner Text wird hier noch aufbereitet.
+    if isinstance(haystack_lower, str):
+        haystack_lower = _haystacks(haystack_lower)
+
+    def found(part):
+        normal = _norm(part)
+        if normal and any(normal in haystack for haystack in haystack_lower):
+            return True
+        # Schreibweise ohne "e" (Köhler -> kohler) nur als ganzes Wort: sonst
+        # träfe z. B. "Bär" (-> "bar") jede "Barzahlung".
+        plain = _norm_plain(part)
+        if not plain or plain == normal:
+            return False
+        pattern = re.compile(r"(?<![a-z0-9])" + re.escape(plain) + r"(?![a-z0-9])")
+        return any(pattern.search(haystack) for haystack in haystack_lower)
+
     first_name, last_name = _norm(member.first_name), _norm(member.last_name)
     first_ok, last_ok = usable(first_name), usable(last_name)
-    first_hit = first_ok and first_name in haystack_lower
-    last_hit = last_ok and last_name in haystack_lower
+    first_hit = first_ok and found(member.first_name)
+    last_hit = last_ok and found(member.last_name)
 
     if first_hit and (last_hit or not last_ok):
         score = _SCORE_FULL
@@ -187,8 +276,20 @@ def _persons_from_learned(person_text):
     if not person_text:
         return []
 
+    members = Member.query.filter_by(active=True).all()
+
+    # Je Teil ("A und B") das Mitglied über den Namen suchen, auch wenn es seit
+    # dem Lernen umbenannt wurde (gespeichert ist der Name von damals, z. B.
+    # "Hans Mueller" statt heute "Hans Müller"). Vorgeschlagen wird immer der
+    # heutige Anzeigename, sonst bucht der Import einen Namen, den Schritt 2
+    # keinem Mitglied mehr zuordnen kann.
+    parts = [part.strip() for part in re.split(r"\s+und\s+", person_text) if part.strip()]
+    resolved = [resolve_member_by_person(part, members) for part in parts]
+    if parts and all(resolved):
+        return [member.display_name() for member in resolved]
+
     hits = []
-    for member in Member.query.filter_by(active=True).all():
+    for member in members:
         name = member.display_name()
         pos = person_text.find(name)
         if name and pos >= 0:
@@ -196,6 +297,10 @@ def _persons_from_learned(person_text):
     hits.sort()
     if hits:
         return [name for _, name in hits]
+    if any(resolved):
+        # Teilweise erkannt (z. B. Mitglied und Nicht-Mitglied): Erkanntes mit
+        # heutigem Namen, Rest unverändert.
+        return [member.display_name() if member else part for part, member in zip(parts, resolved)]
     return [person_text]
 
 
@@ -263,11 +368,12 @@ def suggest_for_row(text, purpose, amount_cents, recipient="", fee_cents=0):
                 if legacy_rule and not (legacy_rule.person or "").strip():
                     rule = legacy_rule
         if rule:
+            learned_persons = _persons_from_learned(rule.person)
             return {
                 "confidence": CONFIDENCE_LEARNED,
                 "category": rule.category,
-                "person": rule.person or "",
-                "suggested_persons": _persons_from_learned(rule.person),
+                "person": " und ".join(learned_persons) if learned_persons else (rule.person or ""),
+                "suggested_persons": learned_persons,
                 "learning_key": learning_key,
             }
 
@@ -389,11 +495,13 @@ def monthly_contribution_duplicate_hint(row_date, amount_cents, text, purpose, r
     if not row_date or not amount_cents or amount_cents <= 0:
         return None
 
-    haystack_lower = _norm(f"{text or ''} {purpose or ''} {recipient or ''}")
+    haystack_lower = _haystacks(f"{text or ''} {purpose or ''} {recipient or ''}")
     periods = _period_candidates(row_date)
     # Dieselbe Erkennung wie beim Personen-Vorschlag: "Max Muster" trifft nicht
     # mehr zusätzlich Anna Muster über den gemeinsamen Nachnamen.
-    matched_member_ids = {m.id for m, _ in _matching_active_members(haystack_lower)}
+    matched_member_ids = {
+        m.id for m, _ in _matching_active_members(f"{text or ''} {purpose or ''} {recipient or ''}")
+    }
 
     candidates = (
         MonthlyContributionPayment.query

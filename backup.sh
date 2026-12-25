@@ -24,7 +24,20 @@ fi
 
 echo
 echo "Änderungen übernehmen..."
-git add .
+# Nur bereits versionierte Dateien automatisch aufnehmen. Neue Dateien nur nach Rückfrage, damit nie
+# versehentlich etwas Internes oder Echtes in das öffentliche Repository gelangt.
+git add -u
+
+NEUE_DATEIEN="$(git ls-files --others --exclude-standard)"
+if [ -n "$NEUE_DATEIEN" ]; then
+    echo
+    echo "Neue, noch nicht versionierte Dateien (nicht durch .gitignore ausgeschlossen):"
+    echo "$NEUE_DATEIEN"
+    read -p "Diese neuen Dateien ebenfalls aufnehmen? [j/N]: " NEU_JA
+    if [ "$NEU_JA" = "j" ] || [ "$NEU_JA" = "J" ]; then
+        git ls-files --others --exclude-standard -z | xargs -0 git add --
+    fi
+fi
 
 echo
 echo "Commit erstellen..."

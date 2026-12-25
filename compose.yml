@@ -85,7 +85,9 @@ services:
       # Eigener Schlüssel für die Demo: sonst wäre ein Demo-Sitzungscookie auch in der
       # Produktion gültig. Ohne SECRET_KEY_DEMO wird der Produktiv-Schlüssel genutzt (nicht empfohlen).
       SECRET_KEY: ${SECRET_KEY_DEMO:-${SECRET_KEY}}
-      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      # Eigene Adresse der Demo (PUBLIC_BASE_URL_DEMO); ohne sie wie die Produktion. Die Demo
+      # versendet ohnehin keine Mail, die Adresse wird nur für Links gebraucht.
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL_DEMO:-${PUBLIC_BASE_URL:-}}
       ADMIN_USERNAME: ${ADMIN_USERNAME}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD}
       SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}

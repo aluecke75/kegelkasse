@@ -2,6 +2,7 @@
 import smtplib
 from email.message import EmailMessage
 
+from config import is_demo_instance
 from services.settings import setting_value
 
 
@@ -28,6 +29,10 @@ def mail_settings_summary(settings=None):
 
 
 def send_system_mail(to_email, subject, body):
+    # Die Demo enthält echte Mitglieder und E-Mail-Adressen und ist aus dem Internet erreichbar:
+    # sie versendet nie eine Mail, auch wenn Mail dort eingeschaltet wird.
+    if is_demo_instance():
+        return False, "In der Demo werden keine E-Mails versendet."
     settings = mail_settings()
     if not settings["enabled"]:
         return False, "Mailversand ist deaktiviert."

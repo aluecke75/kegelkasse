@@ -16,6 +16,7 @@ import secrets
 import smtplib
 import csv
 import threading
+import ipaddress
 import time
 import urllib.parse
 import urllib.request
@@ -1048,26 +1049,78 @@ def reset_or_delete_test_database(profile, mode="delete"):
 # "Demo ausprobieren") für neue Installationen genutzt wird.
 
 
-# Einfacher Brute-Force-Schutz beim Login: pro Benutzername gezählt, nur im
-# Arbeitsspeicher (kein Schema-Update nötig, setzt sich beim Neustart des
-# Prozesses zurück - für diesen niedrigfrequentierten Vereinseinsatz
-# ausreichend). Sperrt nur kurz, damit sich niemand versehentlich selbst
-# lange aussperrt.
+# Einfacher Brute-Force-Schutz beim Login: pro Benutzername UND pro Absender-IP gezählt, nur im
+# Arbeitsspeicher (kein Schema-Update nötig, setzt sich beim Neustart des Prozesses zurück).
+# Die Namenssperre dauert nur kurz, damit sich niemand versehentlich selbst lange aussperrt.
+# Die IP-Sperre bremst das Durchprobieren vieler Namen von einem Rechner aus (v. a. die aus dem
+# Internet erreichbare Demo). Private/interne Adressen (Heimnetz, Reverse Proxy ohne X-Forwarded-For)
+# werden nie nach IP gesperrt, sonst könnte ein Fehlversuch alle aussperren.
 _LOGIN_FAILED_ATTEMPTS = {}
 _LOGIN_MAX_ATTEMPTS = 5
 _LOGIN_WINDOW_SECONDS = 300
 _LOGIN_LOCKOUT_SECONDS = 60
+_LOGIN_FAILED_BY_IP = {}
+_LOGIN_IP_MAX_ATTEMPTS = 30
+_LOGIN_IP_WINDOW_SECONDS = 600
+_LOGIN_IP_LOCKOUT_SECONDS = 600
+_LOGIN_TRACKED_MAX = 2000  # Obergrenze je Zähler-Verzeichnis, damit der Speicher nicht unbegrenzt wächst
+_LOGIN_USERNAME_MAX_LENGTH = 150
+
+
+def _login_prune(store, window_seconds):
+    """Veraltete Einträge entfernen, sobald das Verzeichnis zu groß wird."""
+    if len(store) <= _LOGIN_TRACKED_MAX:
+        return
+    now = time.time()
+    for key in [k for k, stamps in store.items() if not stamps or now - stamps[-1] >= window_seconds]:
+        store.pop(key, None)
+    if len(store) > _LOGIN_TRACKED_MAX:  # alles noch frisch: die ältesten verwerfen
+        for key in sorted(store, key=lambda k: store[k][-1])[: len(store) - _LOGIN_TRACKED_MAX]:
+            store.pop(key, None)
+
+
+def _login_is_locked(store, key, max_attempts, window_seconds, lockout_seconds):
+    now = time.time()
+    attempts = [t for t in store.get(key, []) if now - t < window_seconds]
+    if attempts:
+        store[key] = attempts
+    else:
+        store.pop(key, None)
+    return len(attempts) >= max_attempts and (now - attempts[-max_attempts]) < lockout_seconds
 
 
 def _login_locked_out(username):
-    now = time.time()
-    attempts = [t for t in _LOGIN_FAILED_ATTEMPTS.get(username, []) if now - t < _LOGIN_WINDOW_SECONDS]
-    _LOGIN_FAILED_ATTEMPTS[username] = attempts
-    return len(attempts) >= _LOGIN_MAX_ATTEMPTS and (now - attempts[-_LOGIN_MAX_ATTEMPTS]) < _LOGIN_LOCKOUT_SECONDS
+    return _login_is_locked(
+        _LOGIN_FAILED_ATTEMPTS, username, _LOGIN_MAX_ATTEMPTS, _LOGIN_WINDOW_SECONDS, _LOGIN_LOCKOUT_SECONDS
+    )
 
 
 def _login_record_failed_attempt(username):
     _LOGIN_FAILED_ATTEMPTS.setdefault(username, []).append(time.time())
+    _login_prune(_LOGIN_FAILED_ATTEMPTS, _LOGIN_WINDOW_SECONDS)
+
+
+def _login_client_ip():
+    """Öffentliche Absender-Adresse oder None (intern/unbekannt: nie nach IP sperren)."""
+    try:
+        address = ipaddress.ip_address(request.remote_addr or "")
+    except ValueError:
+        return None
+    if address.is_private or address.is_loopback or address.is_link_local or address.is_unspecified:
+        return None
+    return str(address)
+
+
+def _login_ip_locked_out(client_ip):
+    return bool(client_ip) and _login_is_locked(
+        _LOGIN_FAILED_BY_IP, client_ip, _LOGIN_IP_MAX_ATTEMPTS, _LOGIN_IP_WINDOW_SECONDS, _LOGIN_IP_LOCKOUT_SECONDS
+    )
+
+
+def _login_record_failed_ip(client_ip):
+    if client_ip:
+        _LOGIN_FAILED_BY_IP.setdefault(client_ip, []).append(time.time())
+        _login_prune(_LOGIN_FAILED_BY_IP, _LOGIN_IP_WINDOW_SECONDS)
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -1076,10 +1129,11 @@ def login():
         return redirect(url_for("dashboard"))
 
     if request.method == "POST":
-        username = request.form.get("username", "").strip()
+        username = request.form.get("username", "").strip()[:_LOGIN_USERNAME_MAX_LENGTH]
         password = request.form.get("password", "")
+        client_ip = _login_client_ip()
 
-        if username and _login_locked_out(username):
+        if _login_ip_locked_out(client_ip) or (username and _login_locked_out(username)):
             flash("Zu viele Fehlversuche. Bitte kurz warten und es erneut versuchen.", "danger")
             return render_template("login.html")
 
@@ -1092,6 +1146,7 @@ def login():
 
         if username:
             _login_record_failed_attempt(username)
+        _login_record_failed_ip(client_ip)
         flash("Benutzername oder Passwort ist falsch.", "danger")
 
     return render_template("login.html")

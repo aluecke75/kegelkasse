@@ -14,7 +14,9 @@ app.config.from_object(Config)
 # Hinter einem Reverse Proxy (z. B. Synology) läuft die App intern über HTTP.
 # Damit generierte externe URLs (z. B. für OAuth-Redirects) das richtige
 # https://... und den richtigen Hostnamen bekommen, X-Forwarded-* auswerten.
-app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_host=1)
+# x_for: echte Absender-Adresse für die IP-Sperre beim Login (ohne den Header bleibt es die interne
+# Adresse des Proxys, und es wird nie nach IP gesperrt).
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 db.init_app(app)
 
@@ -23,7 +25,7 @@ login_manager.login_view = "login"
 login_manager.login_message = "Bitte zuerst anmelden."
 login_manager.init_app(app)
 
-APP_VERSION = "0.99.42"
+APP_VERSION = "0.99.43"
 
 RATE_TYPES = {
     "monthly_fee": "Monatsbeitrag",

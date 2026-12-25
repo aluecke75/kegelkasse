@@ -297,6 +297,18 @@ def keep_own_settings(new_db, own_db):
         con.close()
 
 
+def _prune_safety_backups():
+    """Alte Vorab-Sicherungen der Demo (mit dem früheren Datenstand, ggf. mit echten Dokumenten) auf
+    die Anzahl begrenzen, die DeveloperKit für Vorab-Sicherungen vorsieht. Ein Fehler hier darf eine
+    gelungene Übernahme nicht rückgängig machen."""
+    try:
+        from developerkit.backup.service import cleanup_old_pre_restore_backups
+
+        cleanup_old_pre_restore_backups()
+    except Exception:
+        pass
+
+
 def _missing_documents(db_path, folder):
     con = sqlite3.connect(str(db_path))
     try:
@@ -387,4 +399,5 @@ def _apply_locked(package_path):
         finally:
             shutil.rmtree(staged, ignore_errors=True)
         shutil.rmtree(previous, ignore_errors=True)
+        _prune_safety_backups()
     return {"counts": counts, "with_documents": with_documents, "missing_documents": missing, "backup": safety.name}

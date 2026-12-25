@@ -61,6 +61,23 @@
             {% if current_user.role != "auditor" %}
                 <form method="post" class="imported-link-form">
                     <input type="hidden" name="month" value="{{ month_value }}">
+                    <ul class="imported-assign-list">
+                        {% for item in imported_pending_rows %}
+                            <li>
+                                <label for="assign_{{ item.entry.id }}">
+                                    {{ item.entry.booking_date.strftime("%d.%m.%Y") }}, {{ item.amount_euro }} €,
+                                    im Kassenbuch als „{{ item.entry.person or "ohne Person" }}“ (#{{ item.entry.id }})
+                                    {% if not item.member %}<strong> – nicht erkannt, bitte Mitglied wählen</strong>{% endif %}
+                                </label>
+                                <select id="assign_{{ item.entry.id }}" name="assign_{{ item.entry.id }}">
+                                    <option value="">– nicht zuordnen –</option>
+                                    {% for m in pending_member_options %}
+                                        <option value="{{ m.id }}" {% if item.member and item.member.id == m.id %}selected{% endif %}>{{ m.display_name() }}</option>
+                                    {% endfor %}
+                                </select>
+                            </li>
+                        {% endfor %}
+                    </ul>
                     <button type="submit" name="action" value="link_imported" class="small-button">Aus Kontoauszug übernehmen</button>
                 </form>
             {% endif %}

@@ -60,10 +60,10 @@
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="form_action" value="send">
         <label class="checkbox-row">
-            <input type="checkbox" name="include_documents" value="1" checked>
+            <input type="checkbox" name="include_documents" value="1">
             <span>Dokumente mitkopieren (Belege, Kontoauszüge, Notfallbögen)</span>
         </label>
-        <p class="muted">Ohne Häkchen behält die Demo ihre bisherigen Dateien; neuere Dokumente fehlen dort dann.</p>
+        <p class="muted">Standardmäßig aus: Die Demo ist aus dem Internet erreichbar, und Kontoauszüge und Belege sind echte Vereinsdaten. Ohne Häkchen behält die Demo ihre bisherigen Dateien; neuere Dokumente fehlen dort dann.</p>
         <div class="inline-actions" style="margin-top:12px;">
             <button type="submit" id="sendButton" {% if not has_key %}disabled{% endif %}>Daten in die Demo kopieren</button>
         </div>

@@ -74,7 +74,22 @@ def opening_balances():
         booking_date_raw = request.form.get("booking_date", "").strip()
         description = request.form.get("description", "").strip()
 
-        booking_date = datetime.strptime(booking_date_raw, "%Y-%m-%d").date()
+        try:
+            booking_date = datetime.strptime(booking_date_raw, "%Y-%m-%d").date()
+        except ValueError:
+            flash("Bitte ein gültiges Datum für den Startbestand angeben.", "danger")
+            return redirect(url_for("opening_balances"))
+
+        # Der Startbestand ersetzt alle bisherigen: das neue Datum und die bisherigen Daten dürfen
+        # nicht in einem abgeschlossenen Jahr liegen.
+        from app import closed_year_block_message
+
+        old_dates = [row.booking_date for row in AccountTransaction.query.filter_by(category="opening_balance").all()]
+        for relevant_date in {d.year: d for d in [booking_date] + old_dates}.values():
+            block_reason = closed_year_block_message(relevant_date, require_admin_confirmation=False)
+            if block_reason:
+                flash(block_reason, "danger")
+                return redirect(url_for("opening_balances"))
 
         try:
             cash_cents = form_euro_to_cents("cash_amount", "Barkasse")
@@ -314,6 +329,15 @@ def cashbook_void(entry_id):
     if not reason:
         flash("Bitte einen Storno-Grund eintragen.", "danger")
         return redirect(url_for("cashbook"))
+
+    # Der Storno wirkt auf das Jahr des Eintrags UND (Gegenbuchung) auf das heutige Jahr.
+    from app import closed_year_block_message
+
+    for relevant_date in {d.year: d for d in (entry.booking_date, datetime.today().date())}.values():
+        block_reason = closed_year_block_message(relevant_date, require_admin_confirmation=False)
+        if block_reason:
+            flash(block_reason, "danger")
+            return redirect(url_for("cashbook"))
 
     entry.is_void = True
     entry.voided_at = datetime.utcnow()

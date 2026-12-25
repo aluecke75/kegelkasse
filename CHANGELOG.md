@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.99.43
+
+- **Demo abgesichert:** Beim Kopieren der echten Daten in die Demo sind Dokumente jetzt standardmäßig
+  aus. Die Demo verschickt grundsätzlich keine Mails. Neue Einstellung `PUBLIC_BASE_URL_DEMO` für die
+  eigene Adresse der Demo (sonst wie `PUBLIC_BASE_URL`). Vorab-Sicherungen der Demo werden nach einer
+  Übernahme auf die letzten 10 begrenzt.
+- **Anmeldung:** Fehlversuche werden zusätzlich je öffentlicher IP-Adresse gezählt (30 in 10 Minuten
+  sperren diese Adresse für 10 Minuten). Adressen aus dem Heimnetz werden nie gesperrt. Hinter einem
+  Reverse Proxy muss `X-Forwarded-For` ankommen, sonst greift nur die Sperre je Benutzername.
+- **Abgeschlossene Jahre:** Die Sperre gilt jetzt auch beim Anlegen, Absagen, Wieder-Öffnen und Löschen
+  von Kegelabenden, beim Storno im Kassenbuch, beim Zinsstorno und beim Startbestand. Ein
+  Startbestand ohne Datum gibt eine Meldung statt eines Fehlers.
+- **backup.sh:** Nimmt nur noch bereits versionierte Dateien automatisch auf, neue nur nach Rückfrage.
+- **Monatsbeiträge nach Umbenennung:** Wurde ein Mitglied umbenannt (z. B. „Mueller“ → „Müller“,
+  „Kohler“ → „Köhler“), fand Schritt 2 die schon aus dem Kontoauszug übernommenen Beiträge nicht mehr,
+  und der Monat ließ sich auch nach Eintragen von Hand nicht abschließen. Die Zuordnung erkennt jetzt
+  Umlaute in beiden Schreibweisen (ö/oe/o), Groß-/Kleinschreibung, Akzente, Leerzeichen am Bindestrich
+  und Spitznamen. Nicht erkannte Buchungen lassen sich in Schritt 2 im Kasten „Aus dem Kontoauszug“
+  per Auswahl einem Mitglied zuordnen (kein Stornieren und Neu-Importieren mehr nötig). Doppelt gebucht
+  wird weiterhin nichts.
+- **Kontoauszug-Import:** Gelernte Zuordnungen schlagen immer den heutigen Namen vor, nicht den
+  gespeicherten alten. Beim Umbenennen eines Mitglieds werden die gelernten Regeln mit umgestellt.
+  Die Namenserkennung findet auch Bank-Schreibweisen ohne Umlaut-Punkte („KOHLER“ für Köhler), diese aber
+  nur als ganzes Wort.
+- **Mitglied bearbeiten:** Leerer Vorname wird abgelehnt, ein ungültiges Datum gibt eine Meldung
+  statt eines Fehlers.
+- **Tests:** Neue Prüfungen zur Namenszuordnung laufen unabhängig von den Demo-Daten.
+
 ## v0.99.42
 
 - **Sicherheit, Vereins-Export:** Die ZIP enthielt trotz gegenteiligem Hinweis Zugangsdaten der

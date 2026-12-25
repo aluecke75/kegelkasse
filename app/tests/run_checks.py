@@ -226,6 +226,33 @@ def check_event_lifecycle(client):
         check("Test-Kegelabend aufgeräumt", db.session.get(BowlingEvent, event_id) is None)
 
 
+def check_member_name_resolution():
+    """Läuft unabhängig von den Demo-Daten (check_csv_import_review bricht ab,
+    wenn "Max Mustermann" fehlt)."""
+    # Umbenennung (Regression Dez. 2026): Kassenbuch-Einträge und Lernregeln mit
+    # alter Schreibweise ("Kohler", "Mueller") müssen dem umbenannten Mitglied
+    # ("Köhler", "Müller") weiter zugeordnet werden; Banken lassen Umlaut-Punkte weg.
+    from models import Member
+    from services.csv_import_matching import resolve_member_by_person as _resolve, _member_name_score as _score
+    _renamed = [
+        Member(id=-1, first_name="Testwolf", last_name="Köhlerix", active=True),
+        Member(id=-2, first_name="Testgrete", last_name="Kröntest-Mühlig", active=True),
+        Member(id=-3, first_name="Testhans", last_name="Müllerix", nickname="Lucky", active=True),
+    ]
+    for _text, _expected in [("Testwolf Kohlerix", -1), ("Testwolf Koehlerix", -1), ("TESTWOLF KÖHLERIX", -1),
+                             ("Testgrete Krontest - Muhlig", -2), ("Testgrete Kröntest-Mühlig", -2),
+                             ("Testhans Muellerix", -3), ("Testhans „Lucky“ Müllerix", -3)]:
+        _hit = _resolve(_text, _renamed)
+        check(f"Umbenennung: „{_text}“ wird dem Mitglied zugeordnet", _hit is not None and _hit.id == _expected,
+              _hit.display_name() if _hit else "kein Treffer")
+    check("Umbenennung: nur Vorname ist kein Treffer", _resolve("Testwolf", _renamed) is None)
+    check("Bank ohne Umlaut-Punkte: „KOHLERIX“ trifft Köhlerix",
+          _score(_renamed[0], "ueberw.-gutschrift testwolf kohlerix kegelclub")[0] == 3)
+    _short = Member(id=-4, first_name="Testbert", last_name="Bär", active=True)
+    check("Schreibweise ohne „e“ nur als ganzes Wort („Bär“ trifft nicht „Barzahlung“)",
+          _score(_short, "barzahlung kasse")[0] == 0 and _score(_short, "gutschrift testbert bar")[0] == 3)
+
+
 def check_csv_import_review(client):
     """CSV-Kontoauszug-Datenübernahme (Review-Assistent monthly_bank_closing_csv_import):
     Konfidenz-Vorschläge (gelernt/vermutet/kein Treffer), Lerneffekt beim
@@ -523,6 +550,7 @@ def check_csv_import_review(client):
     from services.csv_import_matching import suggest_for_row as _suggest_for_row, _norm
     check("Namensvergleich: Umlaut, ß und Akzent werden vereinheitlicht",
           _norm("Meßner LÜCKE Luecke Renè") == "messner luecke luecke rene", _norm("Meßner LÜCKE Luecke Renè"))
+
     with app.app_context():
         test_members = [
             Member(first_name="Selbsttesta", last_name="Nachnamentest", active=True),
@@ -1286,6 +1314,174 @@ def check_annual_closing_cutoff(client):
         db.session.commit()
         rest = AccountTransaction.query.filter_by(description=marker).count() + Member.query.filter_by(first_name=marker).count()
     check("Selbsttest-Daten (Jahresabschluss-Stichtag) aufgeräumt", rest == 0, f"{rest} Reste")
+
+
+def check_block1_hardening(admin_id):
+    """Sicherungspaket 2026-12 (Demo und Jahressperre):
+    - Die Demo versendet nie E-Mail.
+    - Die Dokumente-Vorgabe beim Kopieren in die Demo ist aus.
+    - Login-Sperre auch pro öffentlicher IP (interne Adressen nie), Zähler wachsen nicht unbegrenzt.
+    - Jahressperre: Kassierer/Mitglied können in einem abgeschlossenen Jahr weder Abende anlegen,
+      absagen oder wieder öffnen, noch Storno, Zinsstorno oder Startbestand ändern; Admin darf (mit Hinweis).
+    Läuft bewusst außerhalb von "with app.test_client()": der äußere Client behält sonst seine
+    Admin-Anmeldung im Flask-Kontext, und alle anderen Anfragen liefen faktisch als Admin.
+    Alle Testdaten werden am Ende wieder entfernt."""
+    import sys
+    from datetime import date
+    from werkzeug.security import generate_password_hash
+    from config import is_demo_instance
+    from models import (
+        AccountTransaction, AnnualClosing, CashbookEntry, InterestBooking,
+    )
+    from services.mail import send_system_mail
+
+    appmod = sys.modules["app"]
+
+    # --- Mail in der Demo
+    if is_demo_instance():
+        with app.app_context():
+            sent, message = send_system_mail("blk1@example.invalid", "Test", "Test")
+        check("Demo: Mailversand ist hart gesperrt", sent is False and "Demo" in message, message)
+    else:
+        check("Demo: Mailversand ist hart gesperrt (nur in der Demo prüfbar, übersprungen)", True)
+
+    # --- Dokumente beim Kopieren standardmäßig aus
+    template = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "templates", "demo_transfer.html")
+    with open(template, encoding="utf-8") as handle:
+        html = handle.read()
+    check("Demo-Daten: Dokumente mitkopieren ist standardmäßig aus",
+          'name="include_documents" value="1">' in html and 'name="include_documents" value="1" checked' not in html)
+
+    # --- Login-Sperre pro IP
+    appmod._LOGIN_FAILED_BY_IP.clear()
+    appmod._LOGIN_FAILED_ATTEMPTS.clear()
+
+    def try_login(ip, name):
+        c = app.test_client()
+        r = c.post("/login", data={"username": name, "password": "falsch"}, environ_base={"REMOTE_ADDR": ip})
+        return "Zu viele Fehlversuche" in r.get_data(as_text=True)
+
+    outsider = "8.8.4.4"  # öffentlich (Dokumentationsbereiche wie 203.0.113.x gelten als privat)
+    locked_early = any(try_login(outsider, f"blk1_name_{i}") for i in range(appmod._LOGIN_IP_MAX_ATTEMPTS - 1))
+    last_before = try_login(outsider, "blk1_name_last")
+    after = try_login(outsider, "blk1_name_after")
+    check("Login-Sperre: öffentliche IP wird erst nach dem Limit gesperrt", not locked_early and not last_before)
+    check("Login-Sperre: öffentliche IP ist danach auch mit neuem Namen gesperrt", after)
+    internal_locked = any(try_login("192.168.77.5", f"blk1_int_{i}") for i in range(appmod._LOGIN_IP_MAX_ATTEMPTS + 10))
+    check("Login-Sperre: interne Adresse wird nie nach IP gesperrt", not internal_locked)
+    appmod._LOGIN_FAILED_BY_IP.clear()
+    appmod._LOGIN_FAILED_ATTEMPTS.clear()
+    for i in range(appmod._LOGIN_TRACKED_MAX + 500):
+        appmod._login_record_failed_attempt(f"blk1_flood_{i}")
+    size = len(appmod._LOGIN_FAILED_ATTEMPTS)
+    check("Login-Sperre: Zähler wachsen nicht über die Obergrenze", size <= appmod._LOGIN_TRACKED_MAX, f"{size} Einträge")
+    appmod._LOGIN_FAILED_ATTEMPTS.clear()
+
+    # --- Jahressperre
+    year = 2096
+    marker = "SELBSTTEST-JAHRESSPERRE"
+    ids = {}
+    with app.app_context():
+        cashier = User(username="blk1_cashier", password_hash=generate_password_hash("x"), role="cashier", active=True)
+        member = User(username="blk1_member", password_hash=generate_password_hash("x"), role="member", active=True)
+        db.session.add_all([cashier, member])
+        db.session.add(AnnualClosing(year=year, closing_date=date(year + 1, 1, 10)))
+        open_event = BowlingEvent(event_date=date(year, 3, 1), lane_cost_cents=0, status="open", note=marker)
+        closed_event = BowlingEvent(event_date=date(year, 4, 1), lane_cost_cents=0, status="closed", note=marker)
+        closed_event2 = BowlingEvent(event_date=date(year, 4, 8), lane_cost_cents=0, status="closed", note=marker)
+        entry = CashbookEntry(booking_date=date(year, 6, 1), direction="income", account="bank", amount_cents=500,
+                              category="Sonstige Einnahme", reason=marker, created_by_user_id=None)
+        entry2 = CashbookEntry(booking_date=date(year, 6, 2), direction="income", account="bank", amount_cents=300,
+                               category="Sonstige Einnahme", reason=marker, created_by_user_id=None)
+        interest = InterestBooking(booking_date=date(year, 7, 1), period_start=date(year, 6, 1), period_end=date(year, 6, 30),
+                                   net_interest_cents=100, actual_interest_cents=100)
+        db.session.add_all([open_event, closed_event, closed_event2, entry, entry2, interest])
+        db.session.commit()
+        ids = {
+            "cashier": cashier.id, "member": member.id, "open": open_event.id, "closed": closed_event.id,
+            "closed2": closed_event2.id, "entry": entry.id, "entry2": entry2.id, "interest": interest.id,
+        }
+        opening_before = AccountTransaction.query.filter_by(category="opening_balance").count()
+
+    def as_user(user_id):
+        c = app.test_client()
+        with c.session_transaction() as sess:
+            fake_login(sess, user_id)
+            sess["_fresh"] = True
+        return c
+
+    def status_of(event_id):
+        with app.app_context():
+            event = db.session.get(BowlingEvent, event_id)
+            return event.status if event else "gelöscht"
+
+    try:
+        mem, cash, client = as_user(ids["member"]), as_user(ids["cashier"]), as_user(admin_id)
+
+        mem.post(f"/events/{ids['open']}", data={"action": "cancel_event", "cancel_reason": "Sommerfest"})
+        check("Jahressperre: Mitglied kann Abend im abgeschlossenen Jahr nicht absagen", status_of(ids["open"]) == "open", status_of(ids["open"]))
+
+        cash.post(f"/events/{ids['closed']}", data={"action": "reopen"})
+        check("Jahressperre: Kassierer kann Abend im abgeschlossenen Jahr nicht wieder öffnen", status_of(ids["closed"]) == "closed", status_of(ids["closed"]))
+
+        mem.post("/events/new", data={"event_date": f"{year}-05-05", "is_cancelled": "1", "cancel_reason": "Sommerfest"})
+        with app.app_context():
+            created = BowlingEvent.query.filter_by(event_date=date(year, 5, 5)).count()
+        check("Jahressperre: Mitglied kann im abgeschlossenen Jahr keinen Abend anlegen", created == 0, f"{created} angelegt")
+
+        cash.post(f"/cashbook/{ids['entry']}/void", data={"void_reason": marker})
+        with app.app_context():
+            voided = db.session.get(CashbookEntry, ids["entry"]).is_void
+        check("Jahressperre: Kassierer kann Kassenbuch-Eintrag eines abgeschlossenen Jahres nicht stornieren", voided is False)
+
+        cash.post(f"/interest/{ids['interest']}/cancel", data={"cancel_reason": marker})
+        with app.app_context():
+            cancelled = db.session.get(InterestBooking, ids["interest"]).is_cancelled
+        check("Jahressperre: Kassierer kann Zinsbuchung eines abgeschlossenen Jahres nicht stornieren", cancelled is False)
+
+        cash.post("/cashbook/opening-balances", data={
+            "cash_amount": "1,00", "bank_amount": "1,00", "booking_date": f"{year}-01-01", "description": marker,
+        })
+        with app.app_context():
+            opening_after = AccountTransaction.query.filter_by(category="opening_balance").count()
+            marker_rows = AccountTransaction.query.filter_by(description=marker).count()
+        check("Jahressperre: Kassierer kann keinen Startbestand in einem abgeschlossenen Jahr anlegen",
+              opening_after == opening_before and marker_rows == 0, f"{opening_before}->{opening_after}, Marker {marker_rows}")
+
+        r = cash.post("/cashbook/opening-balances", data={"cash_amount": "1,00", "bank_amount": "1,00", "booking_date": "", "description": marker})
+        check("Startbestand: leeres Datum gibt eine Meldung statt eines Serverfehlers", r.status_code in (200, 302), f"Status {r.status_code}")
+
+        # Admin darf weiter (mit Hinweis auf das abgeschlossene Jahr)
+        client.post(f"/events/{ids['closed']}", data={"action": "reopen"})
+        check("Jahressperre: Admin darf einen Abend im abgeschlossenen Jahr weiter öffnen", status_of(ids["closed"]) == "open", status_of(ids["closed"]))
+        client.post(f"/events/{ids['closed2']}/delete")
+        check("Jahressperre: Admin darf einen Abend im abgeschlossenen Jahr weiter löschen", status_of(ids["closed2"]) == "gelöscht", status_of(ids["closed2"]))
+        client.post(f"/cashbook/{ids['entry2']}/void", data={"void_reason": marker})
+        with app.app_context():
+            admin_voided = db.session.get(CashbookEntry, ids["entry2"]).is_void
+        check("Jahressperre: Admin darf einen Kassenbuch-Eintrag weiter stornieren", admin_voided is True)
+    finally:
+        with app.app_context():
+            from models import EventEditLock
+            for event_id in (ids.get("open"), ids.get("closed"), ids.get("closed2")):
+                if event_id:
+                    EventEditLock.query.filter_by(event_id=event_id).delete(synchronize_session=False)
+            BowlingEvent.query.filter_by(note=marker).delete(synchronize_session=False)
+            BowlingEvent.query.filter(BowlingEvent.event_date == date(year, 5, 5)).delete(synchronize_session=False)
+            InterestBooking.query.filter_by(id=ids.get("interest")).delete(synchronize_session=False)
+            AccountTransaction.query.filter(AccountTransaction.description.like(f"%{marker}%")).delete(synchronize_session=False)
+            CashbookEntry.query.filter_by(reason=marker).delete(synchronize_session=False)
+            AnnualClosing.query.filter_by(year=year).delete(synchronize_session=False)
+            User.query.filter(User.username.in_(["blk1_cashier", "blk1_member"])).delete(synchronize_session=False)
+            AuditLog.query.filter(AuditLog.details.like(f"%{marker}%")).delete(synchronize_session=False)
+            db.session.commit()
+            rest = (
+                BowlingEvent.query.filter_by(note=marker).count()
+                + CashbookEntry.query.filter_by(reason=marker).count()
+                + AnnualClosing.query.filter_by(year=year).count()
+                + User.query.filter(User.username.in_(["blk1_cashier", "blk1_member"])).count()
+            )
+    check("Selbsttest-Daten (Jahressperre) aufgeräumt", rest == 0, f"{rest} Reste")
 
 
 def check_penalty_bank_transfer(client):
@@ -2570,6 +2766,7 @@ def run():
         check_event_lifecycle(client)
         check_event_view_no_side_effects(client)
         check_csv_import_review(client)
+        check_member_name_resolution()
         check_import_monthly_contributions(client)
         check_booking_consistency(client)
         check_security_hardening(client)
@@ -2589,6 +2786,7 @@ def run():
         check_demo_transfer(client)  # zuletzt: meldet alte Sitzungen ab
 
     check_pwa()
+    check_block1_hardening(admin.id)
 
     failed = [r for r in results if not r[1]]
     print()

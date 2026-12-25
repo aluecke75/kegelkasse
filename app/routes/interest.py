@@ -492,6 +492,14 @@ def interest_booking_cancel(booking_id):
         flash("Diese Zinsbuchung wurde bereits storniert.", "warning")
         return redirect(url_for("interest_module"))
 
+    from app import closed_year_block_message
+
+    for relevant_date in {d.year: d for d in (booking.booking_date, datetime.today().date())}.values():
+        block_reason = closed_year_block_message(relevant_date, require_admin_confirmation=False)
+        if block_reason:
+            flash(block_reason, "danger")
+            return redirect(url_for("interest_module"))
+
     reason = request.form.get("cancel_reason", "").strip()
     if not reason:
         reason = "Stornierung der Zinsbuchung"

@@ -16,7 +16,12 @@ from models import db, Member, MonthlyContributionBatch, MonthlyContributionPaym
 from services.dates import parse_month_param, month_label, first_day_of_month, shift_weekend_to_monday, last_day_of_month
 from services.money import cents_to_euro, euro_to_cents
 from services.audit import audit_log
-from services.csv_import_matching import suggest_for_row, learn_from_confirmation, monthly_contribution_duplicate_hint
+from services.csv_import_matching import (
+    suggest_for_row,
+    learn_from_confirmation,
+    monthly_contribution_duplicate_hint,
+    resolve_member_by_person,
+)
 from services.pdf_import import parse_bank_statement_pdf
 from routes.cashbook import cashbook_category_options
 from routes.interest import (
@@ -177,12 +182,27 @@ def unlinked_imported_contribution_entries(year, month):
     )
 
 
-def _active_members_by_display_name():
-    """Anzeigename -> aktives Mitglied; mehrdeutige Namen bleiben außen vor."""
-    grouped = {}
-    for member in Member.query.filter_by(active=True).all():
-        grouped.setdefault(member.display_name(), []).append(member)
-    return {name: members[0] for name, members in grouped.items() if len(members) == 1}
+def parse_manual_assignments(form):
+    """Von Hand gewählte Zuordnungen aus Schritt 2: Feld assign_<Kassenbuch-ID>
+    = Mitglieds-ID. Leerer Wert ("– nicht zuordnen –") ergibt None: dieser
+    Eintrag wird dann bewusst nicht zugeordnet. Ungültige Felder zählen nicht."""
+    assignments = {}
+    for key, value in form.items():
+        if not key.startswith("assign_"):
+            continue
+        try:
+            entry_id = int(key.split("_", 1)[1])
+        except ValueError:
+            continue
+        value = (value or "").strip()
+        if not value:
+            assignments[entry_id] = None
+            continue
+        try:
+            assignments[entry_id] = int(value)
+        except ValueError:
+            continue
+    return assignments
 
 
 def contribution_batch_complete(active_members, payments_by_member):
@@ -264,7 +284,7 @@ def finalize_contribution_batch_if_complete(batch, active_members, payments_by_m
     return {"total_cents": total_paid, "newly_booked_cents": newly_booked, "imported_cents": imported}
 
 
-def link_imported_contributions(year, month, user_id, finalize=True):
+def link_imported_contributions(year, month, user_id, finalize=True, manual_assignments=None):
     """Trägt aus dem Kontoauszug übernommene Mitgliedsbeiträge des Monats als
     Monatsbeitrags-Zahlungen ein (siehe Abschnittskommentar oben). Mit
     finalize=True wird der Monat danach abgeschlossen, wenn alle aktiven
@@ -272,7 +292,10 @@ def link_imported_contributions(year, month, user_id, finalize=True):
     keine nicht zuordenbaren Buchungen), damit der Kassierer Auffälliges vor dem
     endgültigen Abschluss in Schritt 2 sieht.
 
-    Zuordnung über den Anzeigenamen im Feld "Person" (so speichert ihn der Import).
+    Zuordnung über den Namen im Feld "Person" (so speichert ihn der Import), auch
+    nach einer Umbenennung (siehe resolve_member_by_person). manual_assignments
+    ({Kassenbuch-ID: Mitglieds-ID}, aus Schritt 2) hat Vorrang; nur aktive
+    Mitglieder zählen.
     Ist der Monat bereits verbucht, wird nichts verknüpft (die Beiträge stehen dann
     möglicherweise doppelt im Kassenbuch - der Aufrufer meldet das).
 
@@ -296,8 +319,23 @@ def link_imported_contributions(year, month, user_id, finalize=True):
         result["finalized_before"] = entries
         return result
 
-    members_by_name = _active_members_by_display_name()
-    if not any((entry.person or "").strip() in members_by_name for entry in entries):
+    active_members = Member.query.filter_by(active=True).all()
+    active_by_id = {member.id: member for member in active_members}
+    manual_assignments = manual_assignments or {}
+    member_for_entry = {}
+    assigned_by_hand_ids = set()
+    for entry in entries:
+        recognized = resolve_member_by_person(entry.person, active_members)
+        if entry.id in manual_assignments:
+            chosen_id = manual_assignments[entry.id]
+            # None = bewusst "nicht zuordnen"; eine unbekannte/inaktive ID ebenso.
+            member = active_by_id.get(chosen_id) if chosen_id is not None else None
+            if member is not None and member is not recognized:
+                assigned_by_hand_ids.add(entry.id)
+        else:
+            member = recognized
+        member_for_entry[entry.id] = member
+    if not any(member_for_entry.values()):
         result["unmatched"] = entries
         return result
 
@@ -315,10 +353,11 @@ def link_imported_contributions(year, month, user_id, finalize=True):
     }
 
     for entry in entries:
-        member = members_by_name.get((entry.person or "").strip())
+        member = member_for_entry.get(entry.id)
         if not member:
             result["unmatched"].append(entry)
             continue
+        assigned_by_hand = entry.id in assigned_by_hand_ids
 
         payment = payments.get(member.id)
         if not payment:
@@ -357,6 +396,10 @@ def link_imported_contributions(year, month, user_id, finalize=True):
         if not member.monthly_value_day:
             member.monthly_value_day = entry.booking_date.day
         note_line = f"Per Kontoauszug übernommen ({cents_to_euro(entry.amount_cents)} €, Kassenbuch #{entry.id})"
+        if (entry.person or "").strip() != member.display_name():
+            note_line += f", im Kassenbuch als „{entry.person or 'ohne Person'}“"
+            if assigned_by_hand:
+                note_line += ", von Hand zugeordnet"
         payment.note = f"{payment.note}; {note_line}" if payment.note else note_line
 
         audit_log(
@@ -366,6 +409,8 @@ def link_imported_contributions(year, month, user_id, finalize=True):
             details=(
                 f"Mitglied: {member.display_name()}; Betrag: {cents_to_euro(entry.amount_cents)} €; "
                 f"Wertstellung: {entry.booking_date}; Kassenbuch #{entry.id}"
+                + (f"; Person im Kassenbuch: {entry.person or '-'}" if (entry.person or "").strip() != member.display_name() else "")
+                + ("; von Hand zugeordnet" if assigned_by_hand else "")
             ),
             object_type="MonthlyContributionPayment",
             object_id=payment.id,
@@ -376,7 +421,6 @@ def link_imported_contributions(year, month, user_id, finalize=True):
 
     # Jedes aktive Mitglied braucht einen Zahlungseintrag, damit der Monat
     # abgeschlossen werden kann (wie beim Speichern in Schritt 2).
-    active_members = Member.query.filter_by(active=True).all()
     for member in active_members:
         if member.id not in payments:
             payment = MonthlyContributionPayment(
@@ -1574,7 +1618,9 @@ def monthly_contributions():
         # Bereits aus dem Kontoauszug ins Kassenbuch übernommene Mitgliedsbeiträge
         # nachträglich hier eintragen (z. B. Importe vor dieser Verknüpfung).
         if action == "link_imported":
-            result = link_imported_contributions(year, month, current_user.id)
+            result = link_imported_contributions(
+                year, month, current_user.id, manual_assignments=parse_manual_assignments(request.form)
+            )
             db.session.commit()
             messages = contribution_link_flash_messages(result, year, month)
             if not messages:
@@ -1758,8 +1804,9 @@ def monthly_contributions():
             names = ", ".join(entry.person or "ohne Person" for entry in pending_unlinked)
             flash(
                 f"Monat nicht abgeschlossen: {len(pending_unlinked)} Mitgliedsbeitrag-Buchung(en) aus dem Kontoauszug "
-                f"({names}) sind keinem aktiven Mitglied zugeordnet. Bitte im Kassenbuch stornieren und mit dem "
-                "richtigen Mitglied neu aus dem Kontoauszug übernehmen – sonst würde der Beitrag doppelt gebucht.",
+                f"({names}) sind keinem aktiven Mitglied zugeordnet. Bitte oben im Kasten „Aus dem Kontoauszug“ "
+                "das richtige Mitglied wählen und „Aus Kontoauszug übernehmen“ drücken (oder die Buchung im "
+                "Kassenbuch stornieren) – sonst würde der Beitrag doppelt gebucht.",
                 "danger",
             )
         shown_clamped = [name for member_id, name in clamped_members if member_id not in auto_link["linked_member_ids"]]
@@ -1811,12 +1858,24 @@ def monthly_contributions():
     # Aus dem Kontoauszug übernommene, hier noch nicht eingetragene Beiträge
     # (nur lesen - eingetragen wird erst per Knopf, siehe action "link_imported").
     imported_pending = unlinked_imported_contribution_entries(year, month)
+    pending_members = Member.query.filter_by(active=True).all()
+    pending_members.sort(key=lambda m: ((m.first_name or "").lower(), (m.last_name or "").lower()))
+    imported_pending_rows = []
+    for entry in imported_pending:
+        resolved = resolve_member_by_person(entry.person, pending_members)
+        imported_pending_rows.append({
+            "entry": entry,
+            "amount_euro": cents_to_euro(entry.amount_cents),
+            "member": resolved,
+        })
 
     return render_template(
         "monthly_contributions.html",
         imported_pending_count=len(imported_pending),
         imported_pending_total=cents_to_euro(sum(entry.amount_cents for entry in imported_pending)),
         imported_pending_names=", ".join(entry.person or "ohne Person" for entry in imported_pending),
+        imported_pending_rows=imported_pending_rows,
+        pending_member_options=pending_members,
         batch=batch,
         rows=rows,
         month_value=period_value,

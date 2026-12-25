@@ -123,3 +123,11 @@ Konto_*.csv
 Kontoauszug*.pdf
 Kontoauszug*.csv
 Umsatz*.csv
+
+# Interne Arbeitsdateien - beschreiben offene Schwachstellen / enthalten Betriebsdetails, nie veröffentlichen
+# (backup.sh pusht in das öffentliche GitHub-Repository)
+/STAND.md
+/todo.md
+/FEHLERPRUEFUNG_2026-1*.md
+scripts/demo_aus_echter_db.sh
+scripts/demo_bereinigen.py

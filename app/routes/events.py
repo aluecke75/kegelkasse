@@ -1068,6 +1068,19 @@ def event_new():
 
         event_date = datetime.strptime(event_date_raw, "%Y-%m-%d").date()
 
+        from app import closed_year_block_message
+
+        block_reason = closed_year_block_message(event_date, require_admin_confirmation=False)
+        if block_reason:
+            flash(block_reason, "danger")
+            return render_template(
+                "event_form.html",
+                event=None,
+                today=event_date_raw or today.isoformat(),
+                form_data=request.form,
+                open_event=open_event,
+            )
+
         if open_event and not is_cancelled and not force_new:
             flash("Es gibt bereits einen offenen Kegelabend. Bitte öffne ihn oder bestätige bewusst, dass du einen neuen Abend anlegen möchtest.", "warning")
             return render_template(
@@ -1264,6 +1277,11 @@ def event_detail(event_id):
                 flash("Bitte einen Grund für den ausgefallenen Kegelabend angeben.", "danger")
                 return redirect(url_for("event_detail", event_id=event.id))
 
+            block_reason = closed_year_block_message(event.event_date, require_admin_confirmation=False)
+            if block_reason:
+                flash(block_reason, "danger")
+                return redirect(url_for("event_detail", event_id=event.id))
+
             reset_event_bookings(event, reason="Kegelabend ausgefallen")
             clear_event_entry_values(event)
             event.lane_cost_cents = 0
@@ -1311,6 +1329,11 @@ def event_detail(event_id):
         if action == "reopen":
             if not can_edit_closed_events():
                 flash("Nur Admin oder Kassierer/-in dürfen abgeschlossene oder ausgefallene Abende wieder öffnen.", "danger")
+                return redirect(url_for("event_detail", event_id=event.id))
+
+            block_reason = closed_year_block_message(event.event_date, require_admin_confirmation=False)
+            if block_reason:
+                flash(block_reason, "danger")
                 return redirect(url_for("event_detail", event_id=event.id))
 
             old_snapshot = event_audit_snapshot(event)
@@ -1649,6 +1672,13 @@ def event_detail(event_id):
 @role_required("admin")
 def event_delete(event_id):
     event = BowlingEvent.query.get_or_404(event_id)
+    from app import closed_year_block_message
+
+    block_reason = closed_year_block_message(event.event_date, require_admin_confirmation=False)
+    if block_reason:
+        flash(block_reason, "danger")
+        return redirect(url_for("event_detail", event_id=event.id))
+
     reset_event_bookings(event, reason="Kegelabend gelöscht")
 
     participants = EventParticipant.query.filter_by(event_id=event.id).all()

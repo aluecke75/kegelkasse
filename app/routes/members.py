@@ -1,4 +1,5 @@
 """Mitgliederverwaltung: Liste, Anlegen, Bearbeiten, Löschen, Login-Konto pflegen."""
+import re
 from datetime import datetime
 
 from flask import request, flash, redirect, url_for, render_template
@@ -7,11 +8,30 @@ from werkzeug.security import generate_password_hash
 
 from extensions import app
 from auth import role_required
-from models import db, Member, User
+from models import db, Member, User, CsvImportRule
 from services.audit import audit_log, audit_value, audit_diff_lines, member_audit_snapshot
 from services.validation import validate_email_format
 
 ASSIGNABLE_MEMBER_ROLES = ("member", "cashier", "admin")
+
+
+def rename_member_in_import_rules(old_name, new_name):
+    """Schreibt nach einer Umbenennung die gelernten Kontoauszug-Regeln auf den
+    neuen Anzeigenamen um. Sonst schlägt der Import weiter den alten Namen vor,
+    bucht ihn ins Kassenbuch, und Schritt 2 findet das Mitglied nicht mehr.
+    Verglichen werden ganze Namen ("A und B" wird geteilt), keine Teilstücke.
+    Rückgabe: Anzahl geänderter Regeln. Committet nicht selbst."""
+    old_name, new_name = (old_name or "").strip(), (new_name or "").strip()
+    if not old_name or not new_name or old_name == new_name:
+        return 0
+    changed = 0
+    for rule in CsvImportRule.query.filter(CsvImportRule.person.isnot(None)).all():
+        parts = re.split(r"(\s+und\s+)", rule.person)
+        new_parts = [new_name if part.strip() == old_name else part for part in parts]
+        if new_parts != parts:
+            rule.person = "".join(new_parts)[:160]
+            changed += 1
+    return changed
 
 
 def is_last_active_admin(user):
@@ -180,9 +200,25 @@ def member_edit(member_id):
             flash("Bitte eine gültige E-Mail-Adresse eingeben.", "danger")
             return redirect(url_for("member_edit", member_id=member.id))
 
-        old_snapshot = member_audit_snapshot(member)
+        first_name_input = request.form.get("first_name", "").strip()
+        if not first_name_input:
+            flash("Vorname ist ein Pflichtfeld.", "danger")
+            return redirect(url_for("member_edit", member_id=member.id))
 
-        member.first_name = request.form.get("first_name", "").strip()
+        try:
+            joined_at_check = request.form.get("joined_at", "").strip()
+            left_at_check = request.form.get("left_at", "").strip()
+            for raw in (joined_at_check, left_at_check):
+                if raw:
+                    datetime.strptime(raw, "%Y-%m-%d")
+        except ValueError:
+            flash("Bitte ein gültiges Datum eingeben.", "danger")
+            return redirect(url_for("member_edit", member_id=member.id))
+
+        old_snapshot = member_audit_snapshot(member)
+        old_display_name = member.display_name()
+
+        member.first_name = first_name_input
         member.last_name = request.form.get("last_name", "").strip()
         member.nickname = request.form.get("nickname", "").strip() or None
         member.email = email_input or None
@@ -206,12 +242,15 @@ def member_edit(member_id):
 
         update_member_login(member)
 
+        renamed_rules = rename_member_in_import_rules(old_display_name, member.display_name())
+
         new_snapshot = member_audit_snapshot(member)
         audit_log(
             "member",
             "member_saved",
             f"Mitglied {member.display_name()} gespeichert",
-            details=audit_diff_lines(old_snapshot, new_snapshot),
+            details=audit_diff_lines(old_snapshot, new_snapshot)
+            + (f"\nKontoauszug-Lernregeln auf den neuen Namen umgestellt: {renamed_rules}" if renamed_rules else ""),
             object_type="Member",
             object_id=member.id,
             old_value="\n".join(f"{key}: {audit_value(value)}" for key, value in old_snapshot.items()),
